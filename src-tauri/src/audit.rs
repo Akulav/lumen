@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use crate::codetools::{canonical_root, read_text, rel_of, walk_files};
 use crate::llm;

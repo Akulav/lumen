@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 
 use crate::state::{now_ms, AppState};
 use crate::platform::{process_cpu_time, process_ram, GpuMemCounter};
@@ -23,7 +23,7 @@ fn check_idle(app: &AppHandle, state: &AppState) {
     }
     state.touch(); // do not fire again while the unload is in progress
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { crate::server::unload_idle(&app, minutes).await });
+    crate::host::async_runtime::spawn(async move { crate::server::unload_idle(&app, minutes).await });
 }
 
 /// llama-server's Prometheus text (`--metrics`) → {"prompt_tokens_total": 15, …} (prefix dropped).
@@ -42,7 +42,7 @@ pub fn parse_prometheus(text: &str) -> Map<String, Value> {
 /// Fetches the server counters; quick timeout so a busy server never stalls the sampler.
 fn engine_counters(state: &AppState, port: u16) -> Option<Map<String, Value>> {
     let http = state.local.clone();
-    let text = tauri::async_runtime::block_on(async move {
+    let text = crate::host::async_runtime::block_on(async move {
         http.get(format!("http://127.0.0.1:{port}/metrics")).timeout(Duration::from_millis(800)).send().await.ok()?.text().await.ok()
     })?;
     let m = parse_prometheus(&text);

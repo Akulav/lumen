@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 
 use crate::state::AppState;
 
@@ -27,7 +27,7 @@ pub struct CatalogEntry {
 }
 
 /// Curated models from 4 GB cards (or no GPU at all) up to 24 GB, **best quality first**: the window
-/// recommends the first one that runs well on this PC (app.js `recommendModel`).
+/// recommends the first one that runs well on this PC (gui/fit.rs `recommend`).
 pub fn catalog() -> Vec<CatalogEntry> {
     vec![
         CatalogEntry {

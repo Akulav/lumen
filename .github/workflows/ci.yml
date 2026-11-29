@@ -1,7 +1,7 @@
 name: CI
 
-# Checks every push to main and every pull request on all three systems: the versions agree, the UI scripts parse,
-# the Rust backend passes clippy (no warnings) and its tests, and the Windows setup compiles.
+# Checks every push to main and every pull request on all three systems: the versions agree,
+# the app (GPUI window + Rust backend) passes clippy (no warnings) and its tests, and the Windows setup compiles.
 # Releases are made by release.yml.
 
 on:
@@ -26,8 +26,6 @@ jobs:
           c="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' src-tauri/Cargo.toml | head -n1)"
           echo "package.json=$v  Cargo.toml=$c"
           test "$v" = "$c"
-      - name: UI scripts parse
-        run: node --check ui/app.js && node --check ui/i18n.js && node --check scripts/vendor.js
 
   app:
     name: App (${{ matrix.os }})
@@ -41,9 +39,9 @@ jobs:
         working-directory: src-tauri
     steps:
       - uses: actions/checkout@v4
-      - name: Linux desktop libraries (WebKitGTK, app indicator)
+      - name: Linux libraries for the GPUI window (X11/Wayland, Vulkan, fonts)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-render0-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

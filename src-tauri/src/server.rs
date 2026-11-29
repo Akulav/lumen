@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -284,7 +284,9 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
             return Err(e);
         }
     };
-    let listed = if state.info.read().vram_total == 0 { crate::runtime::detect_hardware(&state, &exe).await } else { true };
+    // (asked again after a backend switch: device ids differ between Vulkan, CUDA and ROCm builds)
+    let known = { let i = state.info.read(); i.hw_checked && i.devices_for == exe.to_string_lossy() };
+    let listed = if known { true } else { crate::runtime::detect_hardware(&state, &exe).await };
     // the runtime saw no GPU, or only a software one (llvmpipe…): offloading to that would be far slower
     // than the CPU itself
     let cpu_only = settings.backend == "cpu" || {
@@ -350,6 +352,13 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
     if cpu_only {
         args.push("--gpu-layers".into());
         args.push("0".into());
+    } else {
+        // only the GPUs worth a layer: every discrete card, never an iGPU beside them or a software renderer
+        let devices = state.info.read().gpu_devices.clone();
+        if !devices.is_empty() {
+            args.push("--device".into());
+            args.push(devices);
+        }
     }
     let free = crate::platform::available_memory_mb();
     let cache = prompt_cache_mib(free);
@@ -363,19 +372,35 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
         i.message = "Loading model into memory…".into();
     });
 
-    let (mut child, pid) = spawn_server(&state, &exe, &args)?;
-    spawn_logger(&mut child, state.logs.clone(), "llm", Some(app.clone()));
-    set_status(app, |i| i.pid = pid);
-
-    if let Err(e) = wait_healthy(&state.local, port, &mut child, &state.logs).await {
-        let _ = child.start_kill();
-        set_status(app, |i| {
-            i.state = "error".into();
-            i.pid = 0;
-            i.message = e.to_string();
-        });
-        return Err(e);
-    }
+    let mut attempt = 0;
+    let (child, pid) = loop {
+        let (mut child, pid) = spawn_server(&state, &exe, &args)?;
+        spawn_logger(&mut child, state.logs.clone(), "llm", Some(app.clone()));
+        set_status(app, |i| i.pid = pid);
+        match wait_healthy(&state.local, port, &mut child, &state.logs).await {
+            Ok(()) => break (child, pid),
+            Err(e) => {
+                let _ = child.start_kill();
+                // Another program (a game, a second model) took VRAM after --fit measured it, so the KV cache
+                // didn't fit: once, with the automatic context, try again with a small context.
+                if attempt == 0 && settings.ctx_size == 0 && is_out_of_memory(&e.to_string()) {
+                    attempt += 1;
+                    let _ = child.wait().await;
+                    state.log("[lumen] out of VRAM while loading: retrying with an 8k context".to_string());
+                    args.push("--ctx-size".into());
+                    args.push(RETRY_CTX.to_string());
+                    set_status(app, |i| i.message = "Short of VRAM (another program uses it): retrying with a smaller context…".into());
+                    continue;
+                }
+                set_status(app, |i| {
+                    i.state = "error".into();
+                    i.pid = 0;
+                    i.message = e.to_string();
+                });
+                return Err(e);
+            }
+        }
+    };
 
     let n_ctx = read_n_ctx(&state.local, port).await.unwrap_or(4096);
     *state.llm.lock().await = Some(ServerProc { child, port, pid });
@@ -397,6 +422,15 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
     });
     state.log(format!("[lumen] model ready on port {port}, n_ctx={n_ctx}"));
     Ok(())
+}
+
+/// Context for the retry after a load ran out of VRAM.
+const RETRY_CTX: u32 = 8192;
+
+/// llama-server's log for a model or KV cache that did not fit in GPU memory (Vulkan, CUDA, ROCm, Metal).
+fn is_out_of_memory(log: &str) -> bool {
+    let l = log.to_lowercase();
+    ["outofdevicememory", "out of memory", "failed to allocate", "cudamalloc failed", "hipmalloc failed", "insufficient memory"].iter().any(|k| l.contains(k))
 }
 
 async fn read_n_ctx(http: &reqwest::Client, port: u16) -> Option<u32> {
@@ -496,6 +530,15 @@ pub async fn stop_all(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    use super::is_out_of_memory;
+
+    #[test]
+    fn recognises_a_load_that_ran_out_of_vram() {
+        assert!(is_out_of_memory("[llm] ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory"));
+        assert!(is_out_of_memory("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1024 MiB on device 0: cudaMalloc failed: out of memory"));
+        assert!(!is_out_of_memory("error loading model: invalid magic"));
+    }
+
     use super::*;
 
     /// Real processes exiting the way a crashed llama-server does (Windows exit codes).

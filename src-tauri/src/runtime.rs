@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use crate::state::{AppState, LUMEN_UA};
 
@@ -208,7 +208,7 @@ pub async fn update(app: &AppHandle) -> Result<String> {
     crate::updater::runtime_updated(app, version.clone());
     if let Some(m) = model {
         let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::host::async_runtime::spawn(async move {
             let _ = crate::server::start_llm(&app2, &m).await;
         });
     }
@@ -352,9 +352,11 @@ pub fn device_kind(name: &str) -> &'static str {
     "discrete"
 }
 
-/// One device of `llama-server --list-devices`: name, total memory (bytes) and `device_kind`.
+/// One device of `llama-server --list-devices`: its id (`Vulkan1`, `CUDA0`, `ROCm0`, `MTL0`…), name, total
+/// memory (bytes) and `device_kind`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
+    pub id: String,
     pub name: String,
     pub total: u64,
     pub kind: &'static str,
@@ -362,13 +364,24 @@ pub struct Device {
 
 /// Every line `  Vulkan0: AMD Radeon RX 9070 XT (16304 MiB, 15890 MiB free)` of `--list-devices`.
 pub fn parse_devices(text: &str) -> Vec<Device> {
-    let re = regex::Regex::new(r"(?m)^\s*\w+\d+:\s*(.+?)\s*\((\d+)\s*MiB").unwrap();
+    let re = regex::Regex::new(r"(?m)^\s*(\w+\d+):\s*(.+?)\s*\((\d+)\s*MiB").unwrap();
     re.captures_iter(text)
         .filter_map(|c| {
-            let name = c[1].to_string();
-            Some(Device { kind: device_kind(&name), total: c[2].parse::<u64>().ok()? * 1024 * 1024, name })
+            let name = c[2].to_string();
+            Some(Device { id: c[1].to_string(), kind: device_kind(&name), total: c[3].parse::<u64>().ok()? * 1024 * 1024, name })
         })
         .collect()
+}
+
+/// The devices llama-server is told to use (`--device`): every discrete GPU (several cards share the layers,
+/// `--fit` sizes the split to their free VRAM), else the integrated GPU, else none (the CPU). Integrated GPUs
+/// next to a discrete one and software renderers are left out: a layer on them would slow every token down.
+pub fn offload_devices(devices: &[Device]) -> Vec<Device> {
+    let discrete: Vec<Device> = devices.iter().filter(|d| d.kind == "discrete").cloned().collect();
+    if !discrete.is_empty() {
+        return discrete;
+    }
+    devices.iter().find(|d| d.kind == "integrated").cloned().into_iter().collect()
 }
 
 /// The device the recommendations are sized for: the discrete GPU with the most memory, else an integrated
@@ -396,16 +409,30 @@ pub async fn detect_hardware(state: &AppState, exe: &std::path::Path) -> bool {
     }
     let devices = parse_devices(&text);
     let best = best_device(&devices);
+    let use_now = offload_devices(&devices);
+    let npu = crate::platform::npu_name().await.unwrap_or_default();
     state.log(format!(
         "[runtime] devices: {} -> {}",
         if devices.is_empty() { "none".to_string() } else { devices.iter().map(|d| format!("{} ({} MiB, {})", d.name, d.total >> 20, d.kind)).collect::<Vec<_>>().join(", ") },
-        best.as_ref().map(|d| d.name.as_str()).unwrap_or("CPU only")
+        if use_now.is_empty() { "CPU only".to_string() } else { use_now.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(",") }
     ));
+    if !npu.is_empty() {
+        state.log(format!("[runtime] NPU: {npu} (llama.cpp does not run models on NPUs; the GPU/CPU does)"));
+    }
     let mut i = state.info.write();
     i.hw_checked = true;
     i.gpu_integrated = best.as_ref().is_some_and(|d| d.kind == "integrated");
     i.gpu_name = best.as_ref().map(|d| d.name.clone()).unwrap_or_default();
-    i.vram_total = best.filter(|d| d.kind == "discrete").map(|d| d.total).unwrap_or(0);
+    // several discrete cards: llama.cpp splits the layers across them, so their VRAM adds up
+    let discrete: Vec<&Device> = use_now.iter().filter(|d| d.kind == "discrete").collect();
+    i.vram_total = discrete.iter().map(|d| d.total).sum();
+    if discrete.len() > 1 {
+        i.gpu_name = discrete.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(" + ");
+    }
+    i.gpu_count = discrete.len() as u32;
+    i.gpu_devices = use_now.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(",");
+    i.devices_for = exe.to_string_lossy().into_owned();
+    i.npu = npu;
     true
 }
 
@@ -566,12 +593,17 @@ mod tests {
         assert_eq!(d[0].kind, "integrated");
         let best = best_device(&d).unwrap();
         assert_eq!((best.name.as_str(), best.total >> 20, best.kind), ("AMD Radeon RX 9070 XT", 16304, "discrete"));
+        assert_eq!(d[1].id, "Vulkan1");
+        assert_eq!(offload_devices(&d).iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["Vulkan1"], "the iGPU is left out");
         assert!(best_device(&parse_devices("Available devices:\n  (none)\n")).is_none());
         assert!(best_device(&parse_devices("Available devices:\n  Vulkan0: llvmpipe (LLVM 19.1.1, 256 bits) (32000 MiB, 32000 MiB free)\n")).is_none());
         let igpu = best_device(&parse_devices("Available devices:\n  Vulkan0: AMD Radeon(TM) 780M Graphics (8192 MiB, 8000 MiB free)\n")).unwrap();
         assert_eq!(igpu.kind, "integrated");
         let two = parse_devices("Available devices:\n  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11000 MiB free)\n  CUDA1: NVIDIA GeForce RTX 4090 (24564 MiB, 23000 MiB free)\n");
         assert_eq!(best_device(&two).unwrap().name, "NVIDIA GeForce RTX 4090", "the biggest card");
+        assert_eq!(offload_devices(&two).len(), 2, "both cards share the layers");
+        let soft = parse_devices("Available devices:\n  Vulkan0: llvmpipe (LLVM 19.1.1, 256 bits) (32000 MiB, 32000 MiB free)\n  Vulkan1: Intel(R) Iris(R) Xe Graphics (8000 MiB, 7000 MiB free)\n");
+        assert_eq!(offload_devices(&soft).iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["Vulkan1"], "never the software renderer");
         // the RAM the recommendations are sized against is read for real
         assert!(crate::platform::total_memory_mb().unwrap_or(0) > 1024);
         for (name, kind) in [

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 
 use crate::chat::{emit, gen_params, stream_assistant, today};
 use crate::db::Message;

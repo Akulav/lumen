@@ -1,0 +1,1047 @@
+//! The chat: header (title, assistant, context meter, actions), the conversation (markdown replies, reasoning,
+//! tool steps, research and compression events, the live reply), the tool-confirmation bar and the composer.
+
+use std::sync::Arc;
+
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, InteractiveText, SharedString, StyledText, Window};
+use serde_json::Value;
+
+use super::app::{Live, Lumen, Page};
+use super::fit;
+use super::markdown::{Block, Inline, Span};
+use super::theme::{Theme, MONO};
+use super::widgets::{self, icon, Kind};
+use crate::commands;
+use crate::db::Message;
+use crate::host::State;
+
+const READ_WIDTH: f32 = 860.;
+
+impl Lumen {
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.text.trim().to_string();
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        if self.open.is_none() {
+            self.new_chat(None, window, cx);
+        }
+        let Some(o) = self.open.as_ref() else { return };
+        if o.busy {
+            self.toast("Wait for the reply to finish (or stop it) first.", true);
+            return;
+        }
+        if self.info.state != "ready" && self.info.state != "starting" && self.info.model.is_none() && self.st.settings.read().last_model.is_none() {
+            self.toast("Load a model first (Models & engine).", true);
+            return;
+        }
+        let chat_id = o.chat.id.clone();
+        self.composer.take();
+        let attachments = std::mem::take(&mut self.attachments);
+        commands::send_message(self.app.clone(), chat_id, text, self.think, self.web, self.research, Some(attachments));
+        self.research = false;
+        self.stick_bottom = true;
+        self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some((mid, e)), Some(o)) = (self.editing.take(), self.open.as_ref()) else { return };
+        let text = e.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Err(err) = commands::edit_and_resend(self.app.clone(), State(&self.st), o.chat.id.clone(), mid, text, self.think, self.web) {
+            self.toast(err, true);
+        } else if let Some(id) = self.open.as_ref().map(|o| o.chat.id.clone()) {
+            self.open_chat(&id, cx);
+        }
+    }
+
+    pub fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let header = self.render_chat_header(window, cx);
+        let body = match &self.open {
+            Some(o) if !o.messages.is_empty() || self.live.is_some() => self.render_thread(window, cx).into_any_element(),
+            _ => self.render_welcome(cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().flex_1().min_h(px(0.)).child(body))
+            .when_some(self.notice.clone().filter(|_| self.live.is_some()), |d, n| {
+                d.child(div().flex().justify_center().child(widgets::chip(t, n, t.warn).mb(px(6.))))
+            })
+            .when_some(self.confirm.clone(), |d, c| d.child(self.render_confirm(c, cx)))
+            .child(self.render_composer(window, cx))
+    }
+
+    fn render_chat_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let Some(o) = &self.open else {
+            return div().h(px(56.)).border_b_1().border_color(t.line);
+        };
+        let budget = o.budget.max(1);
+        let used = o.chat.ctx_used;
+        let limit = o.chat.ctx_limit;
+        let frac = used as f32 / budget as f32;
+        let assistants = self.settings.assistants.clone();
+        let current = o.chat.assistant_id.as_ref().and_then(|id| assistants.iter().find(|a| &a.id == id)).map(|a| a.name.clone()).unwrap_or("Default assistant".into());
+        let project = o.chat.project_id.as_ref().and_then(|p| self.projects.iter().find(|x| &x.id == p)).cloned();
+        let chat_id = o.chat.id.clone();
+        let pinned = o.chat.pinned;
+        let title: AnyElement = match &self.renaming {
+            Some(r) => r.field("rename", t, window).w(px(360.)).into_any_element(),
+            None => div()
+                .id("chat-title")
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .cursor_pointer()
+                .tooltip(widgets::tip(vec!["Click to rename".into()], t.dark))
+                .child(o.chat.title.clone())
+                .on_click(cx.listener(|me, _, window, cx| {
+                    if let Some(o) = &me.open {
+                        let mut e = widgets::Editor::with_text(cx, o.chat.title.clone(), "Chat name");
+                        e.max_len = 120;
+                        window.focus(&e.focus);
+                        me.renaming = Some(e);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        };
+        let menu = self.assistant_menu.then(|| {
+            let mut m = div()
+                .id("assistant-menu")
+                .occlude()
+                .absolute()
+                .top(px(40.))
+                .left_0()
+                .w(px(280.))
+                .flex()
+                .flex_col()
+                .p(px(4.))
+                .rounded(px(10.))
+                .bg(t.surface2)
+                .border_1()
+                .border_color(t.line2)
+                .shadow_lg();
+            let mut items: Vec<(Option<String>, String, String)> = vec![(None, "Default assistant".into(), "Lumen's own instructions".into())];
+            items.extend(assistants.iter().map(|a| (Some(a.id.clone()), a.name.clone(), a.instructions.chars().take(70).collect())));
+            for (i, (id, name, note)) in items.into_iter().enumerate() {
+                let hover = t.surface3;
+                let cid = chat_id.clone();
+                m = m.child(
+                    div()
+                        .id(("assistant", i))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(div().text_size(px(13.)).child(name))
+                        .child(div().text_size(px(11.5)).text_color(t.text3).child(note))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.assistant_menu = false;
+                            match commands::set_chat_assistant(State(&me.st), cid.clone(), id.clone()) {
+                                Ok(()) => {
+                                    if let Some(o) = me.open.as_mut() {
+                                        o.chat.assistant_id = id.clone();
+                                    }
+                                }
+                                Err(e) => me.toast(e, true),
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            m
+        });
+        let meter_color = if frac > 0.85 { t.bad } else if frac > 0.65 { t.warn } else { t.accent };
+        div()
+            .h(px(56.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(20.))
+            .border_b_1()
+            .border_color(t.line)
+            .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.)).child(title).when_some(project, |d, p| {
+                let folder = p.folder.clone();
+                d.child(
+                    div()
+                        .id("project-chip")
+                        .cursor_pointer()
+                        .tooltip(widgets::tip(vec![p.folder.clone(), "Open the folder".into()], t.dark))
+                        .on_click(move |_, _, _| {
+                            let _ = commands::open_path(folder.clone());
+                        })
+                        .child(widgets::chip(t, format!("📁 {}", p.name), t.accent)),
+                )
+                .child(
+                    div()
+                        .id("detach-project")
+                        .p(px(4.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.7))
+                        .tooltip(widgets::tip(vec!["Stop working in this folder".into(), "The chat keeps its messages".into()], t.dark))
+                        .child(icon("x", 12., t.text3))
+                        .on_click(cx.listener(|me, _, _, cx| {
+                            let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
+                            match commands::set_chat_project(State(&me.st), id.clone(), None) {
+                                Ok(()) => {
+                                    me.refresh_lists();
+                                    me.open_chat(&id, cx);
+                                }
+                                Err(e) => me.toast(e, true),
+                            }
+                        })),
+                )
+            }))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("assistant-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.line2)
+                            .text_size(px(12.5))
+                            .text_color(t.text2)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .child(icon("user", 14., t.text3))
+                            .child(current)
+                            .child(icon("chevron", 12., t.text3))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|me, _, _, cx| {
+                                me.assistant_menu = !me.assistant_menu;
+                                cx.notify();
+                            })),
+                    )
+                    .children(menu),
+            )
+            .child(
+                div()
+                    .id("ctx-meter")
+                    .w(px(120.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .cursor_pointer()
+                    .tooltip(widgets::tip(
+                        vec![
+                            "Context used".into(),
+                            format!("{} of {} tokens. Older messages are compressed automatically near the limit.", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64)),
+                            format!("This chat's limit: {}. Click to change (Auto → 8k → 16k → 32k → 64k).", if limit == 0 { "Auto (the model's window)".to_string() } else { widgets::fmt_k(limit as u64) }),
+                        ],
+                        t.dark,
+                    ))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        let next = match limit {
+                            0 => 8192,
+                            8192 => 16384,
+                            16384 => 32768,
+                            32768 => 65536,
+                            _ => 0,
+                        };
+                        let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
+                        match commands::set_chat_limit(State(&me.st), id, next) {
+                            Ok(b) => {
+                                if let Some(o) = me.open.as_mut() {
+                                    o.chat.ctx_limit = next;
+                                    o.budget = b;
+                                }
+                            }
+                            Err(e) => me.toast(e, true),
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().flex().justify_between().text_size(px(11.)).text_color(t.text3).child("Context").child(format!("{} / {}", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64))))
+                    .child(widgets::bar(t, frac, meter_color)),
+            )
+            .child(
+                widgets::icon_button("pin", "pin", "", if pinned { Kind::Secondary } else { Kind::Ghost }, true, t)
+                    .tooltip(widgets::tip(vec![if pinned { "Unpin" } else { "Pin to the top" }.into()], t.dark))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        if let Some(o) = me.open.as_mut() {
+                            o.chat.pinned = !pinned;
+                            let _ = commands::pin_chat(State(&me.st), o.chat.id.clone(), !pinned);
+                        }
+                        me.refresh_lists();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::icon_button("compress", "compress", "", Kind::Ghost, true, t)
+                    .tooltip(widgets::tip(vec!["Compress".into(), "Summarise older messages to free context".into()], t.dark))
+                    .on_click(cx.listener(|me, _, _, cx| {
+                        if let Some(o) = &me.open {
+                            commands::compress_chat(me.app.clone(), o.chat.id.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                widgets::icon_button("export", "download", "", Kind::Ghost, true, t)
+                    .tooltip(widgets::tip(vec!["Export as Markdown".into()], t.dark))
+                    .on_click(cx.listener(|me, _, _, cx| {
+                        let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
+                        let app = me.app.clone();
+                        me.run(cx, async move { commands::export_chat(app, id).await }, |me, r, _| match r {
+                            Ok(Some(p)) => me.toast(format!("Saved {p}"), false),
+                            Ok(None) => {}
+                            Err(e) => me.toast(e, true),
+                        });
+                    })),
+            )
+            .child(
+                widgets::icon_button("del-chat", "trash", "", Kind::Ghost, true, t)
+                    .tooltip(widgets::tip(vec!["Delete chat".into()], t.dark))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        me.confirm_delete = Some(("chat".into(), chat_id.clone()));
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let backend = self.settings.backend.clone();
+        let catalog = crate::models::catalog();
+        let rec = fit::recommend(&catalog, &self.info, &backend).cloned();
+        let have_models = !self.local.is_empty();
+        let mut col = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .px(px(32.))
+            .child(gpui::img(widgets::logo()).size(px(64.)).rounded(px(14.)))
+            .child(div().text_size(px(28.)).font_weight(FontWeight::BOLD).child("What can I help with?"))
+            .child(div().text_size(px(13.5)).text_color(t.text3).child("Everything runs on this computer. Nothing you type leaves it. · Made by Akulav"))
+            .child(div().text_size(px(12.5)).text_color(t.text2).child(fit::hardware_line(&self.info, &backend)));
+        if !have_models {
+            if let Some(r) = rec {
+                let (repo, file) = (r.repo.to_string(), r.file.to_string());
+                let downloading = self.downloads.values().any(|d| d.label == r.file);
+                col = col.child(
+                    widgets::card(t)
+                        .w(px(520.))
+                        .mt(px(10.))
+                        .child(widgets::section_title(t, "sparkle", format!("Recommended for this PC: {}", r.name), format!("{:.1} GB · {}", r.size_gb, r.tag)))
+                        .child(div().text_size(px(13.)).text_color(t.text2).child(r.desc_en))
+                        .child(
+                            div().flex().gap(px(8.)).child(
+                                widgets::icon_button("dl-rec", "download", if downloading { "Downloading…" } else { "Download and load it" }, Kind::Primary, !downloading, t).on_click(cx.listener(
+                                    move |me, _, _, cx| {
+                                        me.start_download(repo.clone(), file.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(widgets::button("more-models", "Other models", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                                me.page = Page::Models;
+                                cx.notify();
+                            }))),
+                        ),
+                );
+            }
+        } else {
+            let tips = [("brain", "Think", "Reason step by step before answering"), ("globe", "Web", "Search the web and cite sources"), ("telescope", "Research", "Several rounds of searching into a report"), ("folder", "Projects", "Open a folder: the model reads and edits its files")];
+            col = col.child(div().flex().flex_wrap().justify_center().gap(px(10.)).mt(px(8.)).max_w(px(720.)).children(tips.into_iter().map(|(i, title, body)| {
+                widgets::card(t).w(px(165.)).gap(px(6.)).p(px(14.)).child(icon(i, 18., t.accent)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(px(12.)).text_color(t.text3).child(body))
+            })));
+        }
+        col
+    }
+
+    fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(o) = &self.open else { return div().id("thread") };
+        let messages: Vec<Message> = o.messages.clone();
+        let busy = o.busy;
+        let last_user = messages.iter().rposition(|m| m.role == "user");
+        let last_assistant = messages.iter().rposition(|m| m.role == "assistant");
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut i = 0;
+        while i < messages.len() {
+            let m = &messages[i];
+            match m.role.as_str() {
+                "user" => items.push(self.render_user(m, Some(i) == last_user && !busy, window, cx).into_any_element()),
+                "assistant" => items.push(self.render_assistant(m, Some(i) == last_assistant && !busy, cx).into_any_element()),
+                "tool" => {
+                    // consecutive tool steps form one group
+                    let start = i;
+                    while i + 1 < messages.len() && messages[i + 1].role == "tool" {
+                        i += 1;
+                    }
+                    items.push(self.render_tools(&messages[start..=i], cx).into_any_element());
+                }
+                "event" => items.push(self.render_event(m).into_any_element()),
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(l) = self.live.clone() {
+            items.push(self.render_live(&l).into_any_element());
+        } else if busy {
+            items.push(self.render_live(&Live::default()).into_any_element());
+        }
+        let scroll = self.chat_scroll.clone();
+        div()
+            .id("thread")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.chat_scroll)
+            .on_scroll_wheel(cx.listener(move |me, _, _, _| {
+                // following the reply until you scroll up; back at the bottom, it follows again
+                let max = scroll.max_offset().height;
+                me.stick_bottom = -scroll.offset().y >= max - px(40.);
+            }))
+            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w_full().max_w(px(READ_WIDTH)).flex().flex_col().gap(px(18.)).children(items)))
+    }
+
+    fn render_user(&mut self, m: &Message, last: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let editing = self.editing.as_ref().filter(|(id, _)| *id == m.id).map(|(_, e)| e.render("edit-box", t, window));
+        let images: Vec<String> = m.meta["images"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().or(x["name"].as_str()).map(str::to_string)).collect()).unwrap_or_default();
+        let files: Vec<String> = m.meta["attached"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let content = m.content.clone();
+        let mid = m.id.clone();
+        let mid2 = m.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(6.))
+            .group("user")
+            .when(m.compressed, |d| d.opacity(0.55))
+            .when(!images.is_empty() || !files.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().justify_end().gap(px(6.)).children(images.iter().map(|n| widgets::chip(t, format!("🖼 {}", short(n)), t.accent))).children(files.iter().map(|n| widgets::chip(t, format!("📄 {n}"), t.text2))))
+            })
+            .child(match editing {
+                Some(ed) => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(14.))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.brand_a)
+                    .child(ed.min_h(px(60.)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(widgets::button("edit-cancel", "Cancel", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                                me.editing = None;
+                                cx.notify();
+                            })))
+                            .child(widgets::button("edit-send", "Send again", Kind::Primary, true, t).on_click(cx.listener(|me, _, _, cx| me.finish_edit(cx)))),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .max_w(px(READ_WIDTH * 0.8))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(16.))
+                    .bg(t.user_bubble)
+                    .text_size(px(14.5))
+                    .line_height(px(22.))
+                    .child(content.clone())
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .invisible()
+                    .group_hover("user", |s| s.visible())
+                    .child(small_action("copy-u", &m.id, "copy", "Copy", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))))
+                    .when(last, |d| {
+                        d.child(small_action("edit-u", &mid, "edit", "Edit and send again", t).on_click(cx.listener(move |me, _, window, cx| {
+                            let text = me.open.as_ref().and_then(|o| o.messages.iter().find(|x| x.id == mid2)).map(|x| x.content.clone()).unwrap_or_default();
+                            let mut e = widgets::Editor::new(cx, "Message", true);
+                            e.set(text);
+                            window.focus(&e.focus);
+                            me.editing = Some((mid2.clone(), e));
+                            cx.notify();
+                        })))
+                    })
+                    .child(small_action("del-u", &mid, "trash", "Delete this question and its answer", t).on_click(cx.listener({
+                        let mid = mid.clone();
+                        move |me, _, _, cx| {
+                            let Some(cid) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
+                            match commands::delete_exchange(State(&me.st), cid.clone(), mid.clone()) {
+                                Ok(_) => me.open_chat(&cid, cx),
+                                Err(e) => me.toast(e, true),
+                            }
+                        }
+                    }))),
+            )
+    }
+
+    fn render_assistant(&mut self, m: &Message, last: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let blocks = self.blocks_for(&m.id, &m.content);
+        let meta = m.meta.clone();
+        let mut stats: Vec<String> = Vec::new();
+        if let Some(tps) = meta["tps"].as_f64().filter(|x| *x > 0.0) {
+            stats.push(format!("{tps:.1} tok/s"));
+        }
+        if let Some(n) = meta["tokens"].as_u64().filter(|x| *x > 0) {
+            stats.push(format!("{} tokens", widgets::fmt_k(n)));
+        }
+        if let Some(ms) = meta["elapsed_ms"].as_f64() {
+            stats.push(format!("{:.1}s", ms / 1000.0));
+        }
+        if let Some(c) = meta["cached_tokens"].as_u64().filter(|x| *x > 0) {
+            stats.push(format!("{} cached", widgets::fmt_k(c)));
+        }
+        let sources: Vec<(String, String)> = meta["sources"].as_array().map(|a| a.iter().map(|s| (s["title"].as_str().or(s["url"].as_str()).unwrap_or("").to_string(), s["url"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
+        let content = m.content.clone();
+        let speaking = self.speaking.as_deref() == Some(m.id.as_str());
+        let id = m.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .group("asst")
+            .when(m.compressed, |d| d.opacity(0.55))
+            .when(!m.reasoning.trim().is_empty(), |d| d.child(self.render_reasoning(&m.id, &m.reasoning, meta["think_s"].as_u64(), cx)))
+            .child(render_blocks(&blocks, t, &m.id))
+            .when(!sources.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().gap(px(6.)).children(sources.into_iter().enumerate().map(|(i, (title, url))| {
+                    div()
+                        .id(SharedString::from(format!("src-{}-{i}", m.id)))
+                        .cursor_pointer()
+                        .tooltip(widgets::tip(vec![url.clone()], t.dark))
+                        .on_click(move |_, _, _| {
+                            let _ = commands::open_url(url.clone());
+                        })
+                        .child(widgets::chip(t, format!("{}. {}", i + 1, title.chars().take(48).collect::<String>()), t.accent))
+                })))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(small_action("copy-a", &m.id, "copy", "Copy", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))))
+                    .child(small_action("speak", &m.id, if speaking { "stop" } else { "speaker" }, if speaking { "Stop reading" } else { "Read aloud" }, t).on_click(cx.listener({
+                        let id = id.clone();
+                        move |me, _, _, cx| {
+                            if me.speaking.as_deref() == Some(id.as_str()) {
+                                super::speech::stop();
+                                me.speaking = None;
+                            } else {
+                                let text = me.open.as_ref().and_then(|o| o.messages.iter().find(|x| x.id == id)).map(|x| super::markdown::speakable(&x.content)).unwrap_or_default();
+                                match super::speech::speak(&id, &text) {
+                                    Ok(()) => me.speaking = Some(id.clone()),
+                                    Err(e) => me.toast(e, true),
+                                }
+                            }
+                            cx.notify();
+                        }
+                    })))
+                    .when(last, |d| {
+                        d.child(small_action("regen", &id, "refresh", "Regenerate", t).on_click(cx.listener(|me, _, _, cx| {
+                            if let Some(o) = &me.open {
+                                commands::regenerate(me.app.clone(), o.chat.id.clone(), me.think, me.web);
+                            }
+                            cx.notify();
+                        })))
+                    })
+                    .when(!stats.is_empty(), |d| d.child(div().ml(px(8.)).text_size(px(11.5)).text_color(t.text3).child(stats.join(" · ")))),
+            )
+    }
+
+    fn render_reasoning(&mut self, id: &str, text: &str, secs: Option<u64>, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let open = self.show_reasoning.contains(id);
+        let key = id.to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("think-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(t.glow)
+                    .cursor_pointer()
+                    .child(icon("brain", 14., t.glow))
+                    .child(match secs {
+                        Some(s) => format!("Thought for {s}s"),
+                        None => "Reasoning".to_string(),
+                    })
+                    .child(div().text_color(t.text3).child(if open { "▾" } else { "▸" }))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        if !me.show_reasoning.remove(&key) {
+                            me.show_reasoning.insert(key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| d.child(div().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text2).child(text.trim().to_string())))
+    }
+
+    fn render_tools(&mut self, steps: &[Message], cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let gid = steps[0].id.clone();
+        let open = self.show_reasoning.contains(&gid);
+        let key = gid.clone();
+        let names: Vec<String> = steps.iter().map(|m| tool_label(&m.meta["name"], &m.meta["arguments"])).collect();
+        let failed = steps.iter().filter(|m| m.meta["ok"] == false).count();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(12.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .id(SharedString::from(format!("tools-{gid}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(t.text2)
+                    .child(icon("terminal", 14., t.accent))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if steps.len() == 1 { names[0].clone() } else { format!("{} steps: {}", steps.len(), names.join(", ")) }))
+                    .when(failed > 0, |d| d.child(widgets::chip(t, format!("{failed} failed"), t.bad)))
+                    .child(div().text_color(t.text3).child(if open { "▾" } else { "▸" }))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        if !me.show_reasoning.remove(&key) {
+                            me.show_reasoning.insert(key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| {
+                d.children(steps.iter().map(|m| {
+                    // a file change shows its diff and can be undone; other tools show their result
+                    let d = &m.meta["display"];
+                    let diff = (d["kind"] == "diff").then(|| d["diff"].as_str().unwrap_or("").to_string());
+                    let shown = diff.unwrap_or_else(|| m.content.clone()).chars().take(4000).collect::<String>();
+                    let undo = d["backup"].as_str().map(str::to_string);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(tool_label(&m.meta["name"], &m.meta["arguments"])))
+                        .child(div().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.)).text_color(t.text2).child(shown))
+                        .when_some(undo, |d, b| {
+                            d.child(div().child(widgets::button(SharedString::from(format!("undo-{}", m.id)), "Undo this change", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(move |me, _, _, cx| {
+                                match commands::undo_change(State(&me.st), b.clone()) {
+                                    Ok(msg) => me.toast(msg, false),
+                                    Err(e) => me.toast(e, true),
+                                }
+                                cx.notify();
+                            }))))
+                        })
+                }))
+            })
+    }
+
+    fn render_event(&self, m: &Message) -> impl IntoElement {
+        let t = self.theme;
+        let meta = &m.meta;
+        let state = meta["state"].as_str().unwrap_or("");
+        let pct = (meta["progress"].as_f64().unwrap_or(0.0) * 100.0).round();
+        let (ic, title, note) = match meta["kind"].as_str() {
+            Some("compress") => (
+                "compress",
+                if state == "done" { "Compressed older messages".to_string() } else { format!("Compressing… {pct}%") },
+                if state == "done" { format!("{} messages: {} → {} tokens", meta["count"], meta["before"], meta["after"]) } else { String::new() },
+            ),
+            Some("research") => (
+                "telescope",
+                if state == "done" { "Research done".to_string() } else if state == "cancelled" || state == "error" { "Research stopped".to_string() } else { format!("Researching… {pct}%") },
+                meta["objective"].as_str().unwrap_or("").to_string(),
+            ),
+            _ => ("sparkle", m.content.clone(), String::new()),
+        };
+        let steps: Vec<String> = meta["steps"].as_array().map(|a| a.iter().rev().take(6).rev().filter_map(|s| s.as_str().or(s["text"].as_str()).map(str::to_string)).collect()).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line)
+            .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(icon(ic, 15., t.accent)).child(title))
+            .when(!note.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.text2).child(note)))
+            .children(steps.into_iter().map(|s| div().text_size(px(12.)).text_color(t.text3).child(format!("· {s}"))))
+            .when_some(meta["error"].as_str(), |d, e| d.child(div().text_size(px(12.)).text_color(t.bad).child(e.to_string())))
+    }
+
+    fn render_live(&mut self, l: &Live) -> impl IntoElement {
+        let t = self.theme;
+        let blocks = Arc::new(super::markdown::parse(&l.content));
+        let waiting = l.content.is_empty() && l.reasoning.is_empty() && l.tool.is_none();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when_some(l.tool.clone(), |d, tool| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(12.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.line)
+                        .text_size(px(12.5))
+                        .child(icon("terminal", 14., t.glow))
+                        .child(format!("Running {}", tool_label(&tool["name"], &tool["arguments"])))
+                        .when_some(tool["progress"].as_str(), |d, p| d.child(widgets::chip(t, p.to_string(), t.text3))),
+                )
+            })
+            .when(!l.reasoning.is_empty() && l.content.is_empty(), |d| {
+                let tail: String = l.reasoning.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.glow).child(icon("brain", 14., t.glow)).child("Thinking…"))
+                        .child(div().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text3).child(tail)),
+                )
+            })
+            .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live")))
+            .when(waiting, |d| d.child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.text3).child(widgets::dot(t.glow, 8.)).child("Working…")))
+            .when(l.tps > 0.0, |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("{:.1} tok/s · {} tokens", l.tps, l.tokens))))
+    }
+
+    fn render_confirm(&self, c: super::app::Confirm, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let what = if c.scope.starts_with("mcp:") { format!("The model wants to use {}", &c.scope[4..]) } else { "The model wants to run a command".to_string() };
+        let answer = |label: &'static str, decision: &'static str, kind: Kind, id: String, cx: &mut Context<Self>| {
+            widgets::button(SharedString::from(format!("confirm-{decision}")), label, kind, true, t).on_click(cx.listener(move |me, _, _, cx| {
+                commands::confirm_tool(State(&me.st), id.clone(), decision.to_string());
+                me.confirm = None;
+                cx.notify();
+            }))
+        };
+        div().w_full().flex().justify_center().px(px(24.)).pb(px(8.)).child(
+            div()
+                .w_full()
+                .max_w(px(READ_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(14.))
+                .rounded(px(14.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.warn)
+                .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(icon("shield", 16., t.warn)).child(what))
+                .child(div().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.5)).child(c.command.clone()))
+                .when(!c.cwd.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("in {}", c.cwd))))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(answer("Allow once", "allow", Kind::Primary, c.id.clone(), cx))
+                        .child(answer("Always allow in this chat", "always", Kind::Secondary, c.id.clone(), cx))
+                        .child(answer("Deny", "deny", Kind::Danger, c.id.clone(), cx)),
+                ),
+        )
+    }
+
+    fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let busy = self.open.as_ref().is_some_and(|o| o.busy);
+        let focused = self.composer.focus.is_focused(window);
+        let vision = self.info.vision;
+        let atts = self.attachments.clone();
+        div().w_full().flex().justify_center().px(px(24.)).pb(px(18.)).pt(px(6.)).child(
+            div()
+                .w_full()
+                .max_w(px(READ_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(18.))
+                .bg(t.surface)
+                .border_1()
+                .border_color(if focused { t.brand_a } else { t.line2 })
+                .shadow_md()
+                .when(!atts.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap(px(6.)).children(atts.iter().enumerate().map(|(i, a)| {
+                        let image = is_image(&a.name);
+                        div()
+                            .id(("att", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .pl(px(10.))
+                            .pr(px(4.))
+                            .h(px(28.))
+                            .rounded(px(8.))
+                            .bg(t.surface2)
+                            .border_1()
+                            .border_color(if image && !vision { t.warn } else { t.line })
+                            .text_size(px(12.5))
+                            .when(image && !vision, |d| d.tooltip(widgets::tip(vec!["The loaded model can't see images".into(), "Add vision to it on the Models page".into()], t.dark)))
+                            .child(icon(if image { "image" } else { "file" }, 14., t.text3))
+                            .child(short(&a.name))
+                            .child(
+                                div().id(("att-x", i)).p(px(3.)).rounded(px(5.)).cursor_pointer().hover(|s| s.opacity(0.7)).child(icon("x", 12., t.text3)).on_click(cx.listener(move |me, _, _, cx| {
+                                    if i < me.attachments.len() {
+                                        me.attachments.remove(i);
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                    })))
+                })
+                .child(div().id("composer-scroll").max_h(px(220.)).overflow_y_scroll().px(px(4.)).child(self.composer.render("composer", t, window).min_h(px(44.)).line_height(px(22.))))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            widgets::icon_button("attach", "clip", "", Kind::Ghost, true, t)
+                                .tooltip(widgets::tip(vec!["Attach files or images".into(), "Text, code, PDF, DOCX; images need a vision model".into()], t.dark))
+                                .on_click(cx.listener(|me, _, _, cx| {
+                                    me.run(cx, async { commands::pick_files().await }, |me, files, _| {
+                                        for p in files.unwrap_or_default() {
+                                            let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
+                                            me.attachments.push(crate::chat::Attachment { name, path: Some(p), data: None });
+                                        }
+                                    });
+                                })),
+                        )
+                        .child(widgets::toggle_pill("t-think", "brain", "Think", self.think, t).tooltip(widgets::tip(vec!["Think before answering".into(), "Slower, better on hard questions".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            me.think = !me.think;
+                            cx.notify();
+                        })))
+                        .child(widgets::toggle_pill("t-web", "globe", "Web", self.web, t).tooltip(widgets::tip(vec!["Search the web".into(), "Uses the provider from Settings → Web".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            me.web = !me.web;
+                            cx.notify();
+                        })))
+                        .child(widgets::toggle_pill("t-research", "telescope", "Research", self.research, t).tooltip(widgets::tip(vec!["Deep research".into(), "Plans, searches and reads several rounds, then writes a cited report".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            me.research = !me.research;
+                            cx.notify();
+                        })))
+                        .child(div().flex_1())
+                        .child(if busy {
+                            widgets::icon_button("stop", "stop", "Stop", Kind::Secondary, true, t)
+                                .tooltip(widgets::tip(vec!["Stop the reply".into(), "Esc".into()], t.dark))
+                                .on_click(cx.listener(|me, _, _, cx| {
+                                    if let Some(o) = &me.open {
+                                        commands::stop_generation(State(&me.st), o.chat.id.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                        } else {
+                            let can = !self.composer.text.trim().is_empty() || !self.attachments.is_empty();
+                            widgets::icon_button("send", "send", "Send", Kind::Primary, can, t).on_click(cx.listener(|me, _, window, cx| me.send(window, cx)))
+                        }),
+                ),
+        )
+    }
+
+    pub fn start_download(&mut self, repo: String, file: String, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        let label = file.rsplit('/').next().unwrap_or(&file).to_string();
+        self.downloads.insert(format!("pending-{label}"), super::app::Download { label: label.clone(), done: 0, total: 0 });
+        self.run(cx, async move { commands::download_model(app, repo, file).await }, move |me, r, _| {
+            me.downloads.remove(&format!("pending-{label}"));
+            if let Err(e) = r {
+                if e != "cancelled" {
+                    me.toast(e, true);
+                }
+            }
+            me.refresh_models();
+        });
+    }
+}
+
+fn short(name: &str) -> String {
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if n.chars().count() > 32 {
+        format!("{}…", n.chars().take(30).collect::<String>())
+    } else {
+        n.to_string()
+    }
+}
+
+fn is_image(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["png", "jpg", "jpeg", "webp", "gif", "bmp"].iter().any(|e| n.ends_with(&format!(".{e}"))) || n.starts_with("data:image")
+}
+
+fn tool_label(name: &Value, args: &Value) -> String {
+    let name = name.as_str().unwrap_or("tool");
+    let args: Value = match args {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        v => v.clone(),
+    };
+    let detail = ["path", "query", "pattern", "url", "command", "expression", "symbol"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
+    let nice = name.replace('_', " ");
+    if detail.is_empty() {
+        nice
+    } else {
+        format!("{nice}: {}", detail.chars().take(60).collect::<String>())
+    }
+}
+
+fn small_action(prefix: &str, id: &str, name: &'static str, tip: &str, t: Theme) -> gpui::Stateful<gpui::Div> {
+    let hover = t.surface3;
+    div()
+        .id(SharedString::from(format!("{prefix}-{id}")))
+        .p(px(6.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .tooltip(widgets::tip(vec![tip.to_string()], t.dark))
+        .child(icon(name, 15., t.text3))
+}
+
+/// Styled text for one line of inline markdown; links open in the browser.
+fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement {
+    let mut hl = Vec::new();
+    for (r, s) in &inl.spans {
+        let style = match s {
+            Span::Bold => gpui::HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
+            Span::Italic => gpui::HighlightStyle { font_style: Some(gpui::FontStyle::Italic), ..Default::default() },
+            Span::Strike => gpui::HighlightStyle { strikethrough: Some(gpui::StrikethroughStyle { thickness: px(1.), color: Some(t.text3.into()) }), ..Default::default() },
+            Span::Code => gpui::HighlightStyle { color: Some(t.glow.into()), background_color: Some(t.surface3.into()), ..Default::default() },
+            Span::Math => gpui::HighlightStyle { color: Some(t.accent.into()), font_style: Some(gpui::FontStyle::Italic), ..Default::default() },
+            Span::Link => gpui::HighlightStyle {
+                color: Some(t.accent.into()),
+                underline: Some(gpui::UnderlineStyle { thickness: px(1.), color: Some(t.accent.into()), wavy: false }),
+                ..Default::default()
+            },
+        };
+        hl.push((r.clone(), style));
+    }
+    let styled = StyledText::new(inl.text.clone()).with_highlights(hl);
+    let body = div().text_size(px(size)).line_height(px(size * 1.6));
+    if inl.links.is_empty() {
+        return body.child(styled).into_any_element();
+    }
+    let urls: Vec<String> = inl.links.iter().map(|(_, u)| u.clone()).collect();
+    let ranges = inl.links.iter().map(|(r, _)| r.clone()).collect();
+    body.child(InteractiveText::new(id, styled).on_click(ranges, move |i, _, _| {
+        if let Some(u) = urls.get(i).filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            let _ = commands::open_url(u.clone());
+        }
+    }))
+    .into_any_element()
+}
+
+/// A reply's markdown as elements.
+pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement {
+    let mut col = div().flex().flex_col().gap(px(10.)).text_color(t.text);
+    for (i, b) in blocks.iter().enumerate() {
+        let id = SharedString::from(format!("md-{key}-{i}"));
+        col = col.child(match b {
+            Block::Heading(level, inl) => {
+                let size = match level {
+                    1 => 22.,
+                    2 => 19.,
+                    3 => 16.5,
+                    _ => 15.,
+                };
+                div().pt(px(if *level <= 2 { 6. } else { 2. })).font_weight(FontWeight::BOLD).child(inline_el(inl, t, id, size)).into_any_element()
+            }
+            Block::Para(inl) => inline_el(inl, t, id, 14.5),
+            Block::Item(indent, marker, inl) => div()
+                .flex()
+                .gap(px(8.))
+                .pl(px(6. + *indent as f32 * 18.))
+                .child(div().flex_none().min_w(px(14.)).text_size(px(14.5)).line_height(px(23.)).text_color(t.text3).child(marker.clone()))
+                .child(div().flex_1().min_w(px(0.)).child(inline_el(inl, t, id, 14.5)))
+                .into_any_element(),
+            Block::Quote(inl) => div().pl(px(12.)).border_l_2().border_color(t.line2).text_color(t.text2).child(inline_el(inl, t, id, 14.)).into_any_element(),
+            Block::Rule => div().h(px(1.)).bg(t.line2).my(px(4.)).into_any_element(),
+            Block::Math(m) => div().flex().justify_center().py(px(6.)).px(px(12.)).rounded(px(10.)).bg(t.surface).text_size(px(16.)).text_color(t.text).italic().child(m.clone()).into_any_element(),
+            Block::Code { lang, text } => {
+                let copy = text.clone();
+                let label = if lang == "mermaid" { "diagram (mermaid source)".to_string() } else if lang.is_empty() { "code".into() } else { lang.clone() };
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px(px(12.))
+                            .py(px(5.))
+                            .border_b_1()
+                            .border_color(t.line)
+                            .text_size(px(11.5))
+                            .text_color(t.text3)
+                            .child(label)
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("copy-{key}-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.7))
+                                    .child(icon("copy", 12., t.text3))
+                                    .child("Copy")
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                            ),
+                    )
+                    .child(div().id(SharedString::from(format!("code-{key}-{i}"))).overflow_x_scroll().p(px(12.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(text.clone()))
+                    .into_any_element()
+            }
+            Block::Table(rows) => {
+                let mut table = div().flex().flex_col().rounded(px(10.)).border_1().border_color(t.line).overflow_hidden();
+                for (r, row) in rows.iter().enumerate() {
+                    let mut line = div().flex().when(r == 0, |d| d.bg(t.surface2).font_weight(FontWeight::SEMIBOLD)).when(r > 0, |d| d.border_t_1().border_color(t.line));
+                    for (c, cell) in row.iter().enumerate() {
+                        line = line.child(div().flex_1().min_w(px(0.)).px(px(10.)).py(px(6.)).child(inline_el(cell, t, SharedString::from(format!("md-{key}-{i}-{r}-{c}")), 13.5)));
+                    }
+                    table = table.child(line);
+                }
+                table.into_any_element()
+            }
+        });
+    }
+    col
+}

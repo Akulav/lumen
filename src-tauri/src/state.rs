@@ -1,5 +1,5 @@
 //! Shared application state: portable paths, persisted settings, server status and the
-//! per-chat / per-download cancellation flags. One Arc<AppState> is managed by Tauri.
+//! per-chat / per-download cancellation flags. One Arc<AppState> is shared by the window and the backend (host::AppHandle).
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -107,7 +107,6 @@ pub struct Settings {
     /// fraction of the context window that triggers compression
     pub compress_at: f32,
     pub semantic_search: bool,
-    pub close_to_tray: bool,
     pub autoload_model: bool,
     /// Unload the chat model after this many idle minutes to free VRAM (0 = never).
     /// The UI reloads it automatically on the next message.
@@ -185,7 +184,6 @@ impl Default for Settings {
             thinking: true,
             compress_at: 0.72,
             semantic_search: true,
-            close_to_tray: true,
             autoload_model: true,
             idle_unload_min: 30,
             check_updates: true,
@@ -231,6 +229,15 @@ pub struct LlmInfo {
     pub idle_unloaded_min: u32,
     /// When the current model became ready (ms), for the engine uptime.
     pub loaded_at: i64,
+    /// Discrete GPUs the model is spread over (`vram_total` is their sum).
+    pub gpu_count: u32,
+    /// `--device` ids for llama-server (`Vulkan1`, `CUDA0,CUDA1`); empty: let it decide / CPU only.
+    pub gpu_devices: String,
+    /// The llama-server the ids came from (other backends number devices differently).
+    #[serde(skip)]
+    pub devices_for: String,
+    /// The NPU this computer has, shown for information (llama.cpp can't run models on it).
+    pub npu: String,
 }
 
 /// The reply being written in a chat (or the tool it is running): sent with `get_chat` so the window
@@ -276,8 +283,6 @@ pub struct AppState {
     pub last_activity: AtomicI64,
     pub updates: RwLock<UpdateInfo>,
     pub quitting: AtomicBool,
-    /// No tray icon on this desktop (Linux without an app indicator): closing the window quits.
-    pub no_tray: AtomicBool,
     /// Tool calls that wait for the user to allow a process (git, checks): confirm id → answer.
     pub approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
     /// Per chat, the process scopes ("git", "run") the user allowed for the rest of the session.
@@ -285,7 +290,7 @@ pub struct AppState {
     /// Connected MCP servers and their tools.
     pub mcp: crate::mcp::Mcp,
     /// The local API server (api.rs): its task and what the window shows about it.
-    pub api: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pub api: Mutex<Option<crate::host::async_runtime::JoinHandle<()>>>,
     pub api_status: RwLock<String>,
 }
 
@@ -325,7 +330,6 @@ impl AppState {
             last_activity: AtomicI64::new(now_ms()),
             updates: RwLock::new(UpdateInfo::default()),
             quitting: AtomicBool::new(false),
-            no_tray: AtomicBool::new(false),
             approvals: Mutex::new(HashMap::new()),
             allowed_tools: Mutex::new(HashMap::new()),
             mcp: Default::default(),

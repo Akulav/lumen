@@ -93,6 +93,39 @@ pub fn total_memory_mb() -> Option<u64> {
     Some(m.ullTotalPhys / (1024 * 1024))
 }
 
+/// The NPU, if this PC has one: Windows lists them in the "ComputeAccelerator" device class (Intel AI Boost,
+/// AMD Ryzen AI / IPU, Qualcomm Hexagon). Shown for information: llama.cpp runs models on the GPU or CPU.
+pub async fn npu_name() -> Option<String> {
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_PnPEntity -Filter \"PNPClass='ComputeAccelerator'\" | Select-Object -ExpandProperty Name",
+    ]);
+    quiet(&mut cmd);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await.ok()?.ok()?;
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// Flashes the taskbar button until the window is focused (a reply finished, or a tool waits for an OK,
+/// while Lumen was in the background).
+pub fn flash_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: windows::Win32::Foundation::HWND(hwnd as *mut _),
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    // SAFETY: a plain Win32 call with a filled-in struct; a stale handle only makes it fail.
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
 /// The app icon, embedded so the window can get crisp big and small icons at any DPI.
 const APP_ICO: &[u8] = include_bytes!("../icons/icon.ico");
 
@@ -117,8 +150,8 @@ fn ico_entry(ico: &[u8], size: u32) -> Option<&[u8]> {
     best.map(|(_, d)| d)
 }
 
-/// Sets both window icons. Tauri only sets ICON_SMALL (tao's `set_window_icon`), so the taskbar,
-/// Alt+Tab and Task Manager's app group had no big icon and showed a generic one.
+/// Sets both window icons (big and small, from icon.ico at the right size for this DPI), so the taskbar,
+/// Alt+Tab and Task Manager show a crisp icon at any scale.
 pub fn set_window_icons(hwnd: isize) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -277,7 +310,7 @@ mod tests {
         assert_eq!(size(512), 256);
     }
 
-    /// A real (hidden) window gets both icons, which Tauri alone does not give it.
+    /// A real (hidden) window gets both icons.
     #[test]
     fn window_gets_big_and_small_icons() {
         use windows::core::w;

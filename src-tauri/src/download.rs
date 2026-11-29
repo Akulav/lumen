@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 /// Resumable download to `dest` (via `dest.part`). Emits `download-progress` events tagged with `id`.

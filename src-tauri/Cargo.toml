@@ -1,19 +1,23 @@
 [package]
 name = "lumen"
 # keep in sync with package.json (scripts/bump-version.ps1 does it for you)
-version = "0.19.0"
+version = "0.20.0"
 description = "Lumen - hassle-free local AI"
 authors = ["Akulav"]
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+# icon + version info in lumen.exe
+winresource = "0.1"
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
+# The window: Zed's GPUI (GPU-drawn, the system's own title bar with full-size Windows 11 caption buttons)
+gpui = "0.2.2"
+# native open/save/folder dialogs; opening links and files with the system's handler
+rfd = "0.15"
+open = "5"
+# the window's HWND (taskbar flash, icons)
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

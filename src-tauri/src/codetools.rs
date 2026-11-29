@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 use tokio::io::AsyncReadExt;
 
 use crate::state::{new_id, AppState};
@@ -838,8 +838,8 @@ mod tests {
         let (o, _) = outline(&repo, "src-tauri/src/calc.rs").unwrap();
         println!("--- outline\n{o}");
         assert!(o.contains("pub fn eval"));
-        let (o, _) = outline(&repo, "ui/app.js").unwrap();
-        println!("--- outline app.js (first lines)\n{}", o.lines().take(12).collect::<Vec<_>>().join("\n"));
+        let (o, _) = outline(&repo, "src-tauri/src/gui/app.rs").unwrap();
+        println!("--- outline gui/app.rs (first lines)\n{}", o.lines().take(12).collect::<Vec<_>>().join("\n"));
         let (f, d) = find_symbol(&repo, "format_number", "", None).unwrap();
         println!("--- find_symbol\n{f}");
         assert_eq!(d["defs"], 1);

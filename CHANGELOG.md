@@ -7,6 +7,43 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-11-29
+
+### Changed
+- **A new window, in pure Rust**: the Tauri webview and its HTML/JS interface are replaced by a native window drawn
+  on the GPU with GPUI (the toolkit of the Zed editor). It has the system's own title bar, so Windows 11 shows its
+  full-size minimise / maximise / close buttons with snap layouts. No browser engine is inside any more: the program
+  starts faster and uses far less memory (see below), and nothing in a reply can run as web code.
+- **New look**: the AutoNode / AkulavBox design (light and dark follow the system, accent `#2d6fe8`, blue → indigo
+  gradient on main buttons) with a warm colour for the model's reasoning.
+- **GPU choice**: llama-server is now told which GPUs to use: every discrete card (with several cards the model is
+  split across them and their VRAM adds up in the recommendations), an integrated GPU only when there is no discrete
+  one, never a software renderer. Before, llama.cpp could put layers on an integrated GPU next to a fast card. The
+  devices are looked up again after switching the backend.
+- **Out of VRAM**: when another program (a game, say) takes VRAM while a model loads and the load fails for lack of
+  memory, Lumen retries once with an 8k context instead of stopping with an error.
+- Every window part kept its features: chats (search, pin, rename, export, delete, per-chat context limit), Think /
+  Web / Research, attachments (picker and drag-and-drop; a dropped folder becomes the chat's project), assistants,
+  tool confirmations, Undo for file changes, compression, the Models page (engine telemetry, installed models, add
+  vision, catalog with fit badges, Hugging Face search, downloads), Settings (chat, engine, web, assistants, local
+  API, MCP, projects), About and updates.
+- Math in replies is shown as readable Unicode (fractions, roots, Greek, super- and subscripts, operators) instead of
+  KaTeX typesetting; Mermaid diagrams show their source with a "diagram" label instead of a drawing.
+
+### Added
+- **NPU detection**: an NPU (Intel AI Boost, AMD Ryzen AI, Qualcomm, Apple Neural Engine) is shown on the Models page.
+  llama.cpp has no NPU backend, so models still run on the GPU or CPU.
+- The taskbar button flashes when a reply finishes, or a command waits for your OK, while Lumen is in the background.
+- Starting Lumen again while it runs brings its window to the front.
+- The Models page shows the engine log (with a copy button) and which GPUs the engine uses.
+- Text boxes have a real caret: ← → Home End ↑ ↓, Delete, Ctrl+A / C / X / V.
+
+### Removed
+- The tray icon and "close to tray": closing the window ends Lumen and stops the engine.
+- The Romanian interface (replies can still be in Romanian: Settings → Reply language).
+- The `LumenData/webview` folder and the bundled web libraries (marked, DOMPurify, highlight.js, KaTeX, Mermaid).
+- Node.js is no longer needed to build Lumen.
+
 ## [0.19.0] - 2026-11-24
 
 ### Added

@@ -1,5 +1,5 @@
 # Lumen build script, called by run.bat.
-# Installs whatever is missing (Node.js, Rust, MSVC C++ Build Tools, Inno Setup), builds the release exe
+# Installs whatever is missing (Rust, MSVC C++ Build Tools, Inno Setup), builds the release exe
 # and the Windows setup (Inno Setup, src-tauri\installer\lumen.iss), drops the exe into dist\Lumen next
 # to the portable LumenData folder (models/chats are never touched) and the setup into
 # dist\Lumen-setup.exe. Mode "quick" skips the setup.
@@ -54,19 +54,13 @@ trap { Write-Host "`nERROR: $_" -ForegroundColor Red; exit 1 }
 
 if ($Mode -eq "clean") {
     Step "Cleaning build outputs"
-    Remove-Item -Recurse -Force "src-tauri\target", "node_modules" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force "src-tauri\target" -ErrorAction SilentlyContinue
     Ok "done (dist\Lumen\LumenData kept)"
     exit 0
 }
 
 # ---- toolchain -------------------------------------------------------------
 Step "Checking build tools"
-
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Winget-Install "OpenJS.NodeJS.LTS" @()
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw "Node.js install failed" }
-}
-Ok "Node.js $(node --version)"
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Winget-Install "Rustlang.Rustup" @()
@@ -98,22 +92,23 @@ if (-not $quick -and $Mode -ne "dev") {
     Ok "Inno Setup ($iscc)"
 }
 
-# ---- dependencies ----------------------------------------------------------
-Step "Installing npm packages"
-if (Test-Path "package-lock.json") { & npm ci --no-audit --no-fund } else { & npm install --no-audit --no-fund }
-if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
-
 if ($Mode -eq "dev") {
-    Step "Starting dev mode (Ctrl+C to stop)"
-    & npx tauri dev
-    exit $LASTEXITCODE
+    Step "Starting a debug build (close the window to stop)"
+    Push-Location src-tauri
+    & cargo run
+    $code = $LASTEXITCODE
+    Pop-Location
+    exit $code
 }
 
 # ---- build -----------------------------------------------------------------
 $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
 Step "Building Lumen v$version (release exe)"
-& npx tauri build --no-bundle
-if ($LASTEXITCODE -ne 0) { throw "cargo/tauri build failed" }
+Push-Location src-tauri
+& cargo build --release --locked
+$code = $LASTEXITCODE
+Pop-Location
+if ($code -ne 0) { throw "cargo build failed" }
 
 # ---- package ---------------------------------------------------------------
 Step "Copying to dist\Lumen"

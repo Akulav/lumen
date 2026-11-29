@@ -1,5 +1,5 @@
 //! Updates from the GitHub releases (Akulav/lumen): checked 20 s after start and every 6 hours
-//! (Settings → About can turn that off), or when asked (the Check for updates button / tray entry).
+//! (Settings → About can turn that off), or when asked (the Check now button in About).
 //! Also looks for a newer llama.cpp build (runtime.rs installs it).
 //!
 //! A release has ONE file per system, and the same file installs and updates
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 
 use crate::state::{now_ms, AppState, LUMEN_UA};
 
@@ -53,7 +53,7 @@ pub struct AppRelease {
     pub sums: String,
 }
 
-/// What the UI and the tray show. `app` / `runtime` are set only when something newer exists.
+/// What the window shows (About, the update notice). `app` / `runtime` are set only when something newer exists.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UpdateInfo {
     pub current: String,
@@ -68,16 +68,15 @@ pub struct UpdateInfo {
     pub self_built: bool,
 }
 
-/// Emits `update-status` and rebuilds the tray menu so both show the same state.
+/// Emits `update-status` (the window's About page and its update banner show it).
 pub fn publish(app: &AppHandle) {
     let info = app.state::<Arc<AppState>>().updates.read().clone();
-    crate::refresh_tray(app, &info);
     let _ = app.emit("update-status", info);
 }
 
 /// Runs the first check after start-up, then every few hours (when enabled in Settings).
 pub fn spawn_background(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+    crate::host::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
             let state = app.state::<Arc<AppState>>().inner().clone();

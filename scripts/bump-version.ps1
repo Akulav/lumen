@@ -2,7 +2,7 @@
 #   scripts\bump-version.ps1            -> patch bump (0.2.0 -> 0.2.1)
 #   scripts\bump-version.ps1 minor      -> 0.2.0 -> 0.3.0
 #   scripts\bump-version.ps1 1.4.2      -> explicit version
-# package.json is the source of truth (tauri.conf.json reads it); Cargo.toml is kept in sync.
+# package.json is the source of truth; Cargo.toml (and Cargo.lock) are kept in sync.
 param([string]$Part = "patch")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,6 +22,14 @@ switch -regex ($Part) {
 # note: a Regex *instance* is needed for "replace only the first match" ([regex]::Replace has no count)
 $pkg = ([regex]'("version"\s*:\s*")[^"]+(")').Replace($pkg, "`${1}$new`${2}", 1)
 [IO.File]::WriteAllText($pkgPath, $pkg)
+
+# package-lock.json carries the same number (twice: top level and the root package)
+$pkgLockPath = Join-Path $root "package-lock.json"
+if (Test-Path $pkgLockPath) {
+    $pl = [IO.File]::ReadAllText($pkgLockPath)
+    $pl = ([regex]'("version"\s*:\s*")[^"]+(")').Replace($pl, "`${1}$new`${2}", 2)
+    [IO.File]::WriteAllText($pkgLockPath, $pl)
+}
 
 $cargoPath = Join-Path $root "src-tauri\Cargo.toml"
 $cargo = [IO.File]::ReadAllText($cargoPath)

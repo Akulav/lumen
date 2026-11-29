@@ -100,6 +100,26 @@ pub fn total_memory_mb() -> Option<u64> {
     Some(sys.total_memory() / (1024 * 1024))
 }
 
+/// The NPU, if there is one, shown for information (llama.cpp runs models on the GPU or CPU): Linux lists
+/// them under /sys/class/accel (intel_vpu, amdxdna, qaic…); Apple Silicon always has a Neural Engine.
+pub async fn npu_name() -> Option<String> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Some("Apple Neural Engine".into());
+    }
+    let mut names = Vec::new();
+    for e in std::fs::read_dir("/sys/class/accel").ok()?.flatten() {
+        let driver = std::fs::read_link(e.path().join("device/driver")).ok();
+        let name = driver.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+        names.push(match name.as_deref() {
+            Some("intel_vpu") => "Intel NPU".to_string(),
+            Some("amdxdna") => "AMD Ryzen AI NPU".to_string(),
+            Some(n) => n.to_string(),
+            None => e.file_name().to_string_lossy().into_owned(),
+        });
+    }
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 /// Per-process GPU memory / load has no portable source on Linux and macOS: the engine panel shows 0.
 pub struct GpuMemCounter {
     pid: u32,

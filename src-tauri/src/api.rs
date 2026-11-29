@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
+use crate::host::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -42,7 +42,7 @@ pub fn restart(app: &AppHandle) {
         return;
     }
     let app = app.clone();
-    let task = tauri::async_runtime::spawn(async move {
+    let task = crate::host::async_runtime::spawn(async move {
         let state = app.state::<Arc<AppState>>().inner().clone();
         let addr = if lan { format!("0.0.0.0:{port}") } else { format!("127.0.0.1:{port}") };
         let listener = match TcpListener::bind(&addr).await {

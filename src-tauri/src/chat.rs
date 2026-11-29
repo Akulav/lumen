@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 
 use crate::db::{Chat, Message, Project};
 use crate::llm::{self, Delta, StreamResult};
@@ -422,7 +422,7 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
     state.provisional_titles.lock().remove(&chat.id);
     emit(&app, &chat.id, "busy", json!({"busy": false}));
     if !cancel.load(Ordering::Relaxed) {
-        crate::reply_finished(&app);
+        let _ = app.emit("reply-finished", json!({"chat_id": chat.id}));
     }
     result
 }

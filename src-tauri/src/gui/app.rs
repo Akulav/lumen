@@ -1,0 +1,1082 @@
+//! The root view: shared UI state, the backend's events, the sidebar, page routing, the keyboard and toasts.
+//! The pages live in `chat_view.rs`, `models_page.rs` and `settings_page.rs` (as more `impl Lumen` blocks).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    div, img, prelude::*, px, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
+};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::markdown::{self, Block};
+use super::theme::{Theme, FONT};
+use super::widgets::{self, icon, Editor, Edit, Kind};
+use crate::db::{Chat, Message, Project};
+use crate::host::{self, AppHandle, Event, State};
+use crate::state::{AppState, LlmInfo, Settings};
+use crate::updater::UpdateInfo;
+use crate::{commands, models};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Chat,
+    Models,
+    Settings,
+    About,
+}
+
+/// The chat on screen.
+pub struct OpenChat {
+    pub chat: Chat,
+    pub messages: Vec<Message>,
+    pub budget: u32,
+    pub busy: bool,
+}
+
+/// The reply being streamed (or the tool running between two replies).
+#[derive(Default, Clone)]
+pub struct Live {
+    pub content: String,
+    pub reasoning: String,
+    pub tokens: u64,
+    pub tps: f64,
+    pub tool: Option<Value>,
+}
+
+/// A process / MCP tool waiting for the user's OK.
+#[derive(Clone)]
+pub struct Confirm {
+    pub id: String,
+    pub scope: String,
+    pub command: String,
+    pub cwd: String,
+}
+
+#[derive(Clone)]
+pub struct Download {
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub bad: bool,
+    pub until: Instant,
+}
+
+pub struct Lumen {
+    pub app: AppHandle,
+    pub st: Arc<AppState>,
+    pub page: Page,
+    pub theme: Theme,
+    pub focus: gpui::FocusHandle,
+
+    // sidebar
+    pub chats: Vec<Chat>,
+    pub projects: Vec<Project>,
+    pub search: Editor,
+    pub search_hits: Option<HashSet<String>>,
+
+    // chat
+    pub open: Option<OpenChat>,
+    pub composer: Editor,
+    pub think: bool,
+    pub web: bool,
+    pub research: bool,
+    pub attachments: Vec<crate::chat::Attachment>,
+    pub live: Option<Live>,
+    pub confirm: Option<Confirm>,
+    pub notice: Option<String>,
+    pub chat_scroll: ScrollHandle,
+    pub stick_bottom: bool,
+    pub renaming: Option<Editor>,
+    pub editing: Option<(String, Editor)>,
+    pub show_reasoning: HashSet<String>,
+    pub md_cache: HashMap<String, Arc<Vec<Block>>>,
+    pub assistant_menu: bool,
+    pub speaking: Option<String>,
+
+    // engine & models
+    pub info: LlmInfo,
+    pub metrics: Value,
+    pub downloads: BTreeMap<String, Download>,
+    pub local: Vec<models::LocalModel>,
+    pub hf_query: Editor,
+    pub hf_results: Vec<Value>,
+    pub hf_repo: Option<(String, Vec<Value>)>,
+    pub hf_busy: bool,
+    pub page_scroll: ScrollHandle,
+
+    // settings
+    pub settings: Settings,
+    pub fields: HashMap<&'static str, Editor>,
+    pub assistant_edits: Vec<(Editor, Editor)>,
+    pub mcp: Value,
+    pub api_line: String,
+    pub settings_dirty: bool,
+
+    pub updates: UpdateInfo,
+    pub version: String,
+    pub toasts: Vec<Toast>,
+    pub confirm_delete: Option<(String, String)>,
+    pub project_edits: Vec<(String, Editor)>,
+    pub show_logs: bool,
+}
+
+impl Lumen {
+    pub fn new(app: AppHandle, rx: UnboundedReceiver<Event>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let st: Arc<AppState> = host::Manager::state::<Arc<AppState>>(&app).inner().clone();
+        let settings = st.settings.read().clone();
+        let theme = Theme::for_appearance(window.appearance());
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        #[cfg(windows)]
+        if let Some(hwnd) = hwnd(window) {
+            crate::platform::set_window_icons(hwnd);
+        }
+        cx.observe_window_appearance(window, |me, window, cx| {
+            me.theme = Theme::for_appearance(window.appearance());
+            cx.notify();
+        })
+        .detach();
+
+        // the backend's events, as they come (no polling)
+        cx.spawn_in(window, async move |this, cx| {
+            let mut rx = rx;
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(e) = rx.try_recv() {
+                    batch.push(e);
+                }
+                if this.update_in(cx, |me, window, cx| me.on_events(batch, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut me = Self {
+            think: settings.thinking,
+            web: false,
+            research: false,
+            st: st.clone(),
+            page: Page::Chat,
+            theme,
+            focus,
+            chats: Vec::new(),
+            projects: Vec::new(),
+            search: Editor::new(cx, "Search chats", false),
+            search_hits: None,
+            open: None,
+            composer: Editor::new(cx, "Message Lumen…  (Enter sends, Shift+Enter: new line)", true),
+            attachments: Vec::new(),
+            live: None,
+            confirm: None,
+            notice: None,
+            chat_scroll: ScrollHandle::new(),
+            stick_bottom: true,
+            renaming: None,
+            editing: None,
+            show_reasoning: HashSet::new(),
+            md_cache: HashMap::new(),
+            assistant_menu: false,
+            speaking: None,
+            info: st.info.read().clone(),
+            metrics: Value::Null,
+            downloads: BTreeMap::new(),
+            local: models::local_models(&st),
+            hf_query: Editor::new(cx, "Search Hugging Face for GGUF models (e.g. qwen3 gguf)", false),
+            hf_results: Vec::new(),
+            hf_repo: None,
+            hf_busy: false,
+            page_scroll: ScrollHandle::new(),
+            fields: HashMap::new(),
+            assistant_edits: Vec::new(),
+            mcp: commands::mcp_status(State(&st)),
+            api_line: commands::api_status(State(&st)),
+            settings_dirty: false,
+            updates: st.updates.read().clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            toasts: Vec::new(),
+            confirm_delete: None,
+            project_edits: Vec::new(),
+            show_logs: false,
+            settings,
+            app,
+        };
+        // (LUMEN_START_PAGE=models|settings|about opens that page first: used for screenshots in testing)
+        me.page = match std::env::var("LUMEN_START_PAGE").as_deref() {
+            Ok("models") => Page::Models,
+            Ok("settings") => Page::Settings,
+            Ok("about") => Page::About,
+            _ => Page::Chat,
+        };
+        window.focus(&me.composer.focus);
+        me.reload_settings_fields(cx);
+        me.refresh_lists();
+        // open the most recent chat, or start fresh
+        if let Some(first) = me.chats.first().map(|c| c.id.clone()) {
+            let page = me.page;
+            me.open_chat(&first, cx);
+            me.page = page;
+        }
+        // a slow heartbeat only for what has no event: toasts expiring, read-aloud ending
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let alive = this.update(cx, |me, cx| {
+                let before = (me.toasts.len(), me.speaking.clone());
+                me.toasts.retain(|t| t.until > Instant::now());
+                if me.speaking.is_some() {
+                    me.speaking = super::speech::speaking();
+                }
+                if before != (me.toasts.len(), me.speaking.clone()) {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+        me
+    }
+
+    pub fn s(&self) -> State<'_, Arc<AppState>> {
+        State(&self.st)
+    }
+
+    /// Runs backend work on the tokio runtime and hands the result back on the UI thread.
+    pub fn run<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        fut: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let task = host::async_runtime::spawn(fut);
+        cx.spawn(async move |this, cx| {
+            if let Ok(v) = task.await {
+                let _ = this.update(cx, |me, cx| {
+                    done(me, v, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, bad: bool) {
+        // (a long error, like llama-server's last log lines, shows its start; the whole log is on the Models page)
+        let full: String = text.into();
+        let mut text: String = full.lines().take(3).collect::<Vec<_>>().join("\n").chars().take(280).collect();
+        if text.len() < full.len() {
+            text.push('…');
+        }
+        self.toasts.retain(|t| t.text != text);
+        self.toasts.push(Toast { text, bad, until: Instant::now() + Duration::from_secs(if bad { 8 } else { 4 }) });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn refresh_lists(&mut self) {
+        let st = self.st.clone();
+        self.chats = st.db.chats(None).unwrap_or_default();
+        self.chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
+        self.projects = st.db.projects().unwrap_or_default();
+    }
+
+    pub fn refresh_models(&mut self) {
+        self.local = models::local_models(&self.st);
+    }
+
+    pub fn open_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        let v = match commands::get_chat(self.s(), id.to_string()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.toast(e, true);
+                return;
+            }
+        };
+        let chat: Option<Chat> = serde_json::from_value(v["chat"].clone()).ok();
+        let messages: Vec<Message> = serde_json::from_value(v["messages"].clone()).unwrap_or_default();
+        let Some(chat) = chat else { return };
+        self.live = v["live"].as_object().map(|l| Live {
+            content: l.get("content").and_then(Value::as_str).unwrap_or_default().to_string(),
+            reasoning: l.get("reasoning").and_then(Value::as_str).unwrap_or_default().to_string(),
+            tokens: l.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+            tps: l.get("tps").and_then(Value::as_f64).unwrap_or(0.0),
+            tool: l.get("tool").filter(|t| !t.is_null()).cloned(),
+        });
+        self.open = Some(OpenChat { chat, messages, budget: v["budget"].as_u64().unwrap_or(0) as u32, busy: v["busy"].as_bool().unwrap_or(false) });
+        self.confirm = None;
+        self.notice = None;
+        self.renaming = None;
+        self.editing = None;
+        self.assistant_menu = false;
+        self.page = Page::Chat;
+        self.stick_bottom = true;
+        self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn new_chat(&mut self, project_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // an empty chat is reused instead of piling up "New chat" entries
+        if let Some(o) = &self.open {
+            if o.messages.is_empty() && o.chat.project_id == project_id {
+                self.page = Page::Chat;
+                window.focus(&self.composer.focus);
+                return;
+            }
+        }
+        match commands::create_chat(self.s(), project_id, None) {
+            Ok(v) => {
+                self.refresh_lists();
+                if let Some(id) = v["id"].as_str() {
+                    let id = id.to_string();
+                    self.open_chat(&id, cx);
+                }
+                window.focus(&self.composer.focus);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    pub fn blocks_for(&mut self, id: &str, content: &str) -> Arc<Vec<Block>> {
+        if let Some(b) = self.md_cache.get(id) {
+            return b.clone();
+        }
+        let b = Arc::new(markdown::parse(content));
+        if self.md_cache.len() > 2000 {
+            self.md_cache.clear();
+        }
+        self.md_cache.insert(id.to_string(), b.clone());
+        b
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Events from the backend
+    // ------------------------------------------------------------------------------------------
+
+    fn on_events(&mut self, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        // (the 1 s metrics tick only redraws the page that shows it; everything else always redraws)
+        let mut redraw = false;
+        for ev in batch {
+            redraw |= ev.name != "metrics" || self.page == Page::Models;
+            match ev.name.as_str() {
+                "chat-event" => self.on_chat_event(ev.payload, window),
+                "server-status" => {
+                    let was = self.info.state.clone();
+                    self.info = self.st.info.read().clone();
+                    if was != self.info.state {
+                        self.refresh_models();
+                        if self.info.state == "error" && !self.info.message.is_empty() {
+                            let m = self.info.message.clone();
+                            self.toast(m, true);
+                        }
+                    }
+                }
+                "metrics" => self.metrics = ev.payload,
+                "download-progress" => self.on_download(ev.payload),
+                "index-progress" => {
+                    if ev.payload["phase"] == "done" {
+                        self.toast("Project indexed", false);
+                    }
+                }
+                "update-status" => self.updates = self.st.updates.read().clone(),
+                "update-prompt" => self.page = Page::About,
+                "mcp-status" => self.mcp = commands::mcp_status(self.s()),
+                "reply-finished" => {
+                    if !window.is_window_active() {
+                        #[cfg(windows)]
+                        if let Some(h) = hwnd(window) {
+                            crate::platform::flash_window(h);
+                        }
+                    }
+                }
+                "show-window" => window.activate_window(),
+                _ => {}
+            }
+        }
+        if redraw {
+            cx.notify();
+        }
+    }
+
+    fn on_download(&mut self, p: Value) {
+        let id = p["id"].as_str().unwrap_or_default().to_string();
+        let label = p["label"].as_str().unwrap_or_default().to_string();
+        if p["finished"].as_bool() == Some(true) {
+            self.downloads.remove(&id);
+            self.refresh_models();
+            self.toast(format!("Downloaded {label}"), false);
+            // nothing loaded yet: the first model loads by itself
+            if self.info.model.is_none() && label.ends_with(".gguf") && !label.contains("mmproj") {
+                let app = self.app.clone();
+                host::async_runtime::spawn(async move { commands::load_model(app, label).await });
+            }
+            return;
+        }
+        if p["cancelled"].as_bool() == Some(true) {
+            self.downloads.remove(&id);
+            return;
+        }
+        if let Some(e) = p["error"].as_str() {
+            self.downloads.remove(&id);
+            self.toast(format!("{label}: {e}"), true);
+            return;
+        }
+        self.downloads.insert(id, Download { label, done: p["done"].as_u64().unwrap_or(0), total: p["total"].as_u64().unwrap_or(0) });
+    }
+
+    fn on_chat_event(&mut self, p: Value, window: &mut Window) {
+        let chat_id = p["chat_id"].as_str().unwrap_or_default().to_string();
+        let kind = p["kind"].as_str().unwrap_or_default().to_string();
+        // the sidebar follows every chat (titles, order); the rest only the open one
+        if kind == "title" || kind == "busy" {
+            self.refresh_lists();
+        }
+        let Some(open) = self.open.as_mut().filter(|o| o.chat.id == chat_id) else { return };
+        match kind.as_str() {
+            "busy" => {
+                open.busy = p["busy"].as_bool().unwrap_or(false);
+                if !open.busy {
+                    self.live = None;
+                    self.confirm = None;
+                }
+            }
+            "message" => {
+                if let Ok(m) = serde_json::from_value::<Message>(p["message"].clone()) {
+                    let user = m.role == "user";
+                    match open.messages.iter_mut().find(|x| x.id == m.id) {
+                        Some(x) => *x = m,
+                        None => open.messages.push(m),
+                    }
+                    if m_is_tool(&open.messages) {
+                        self.live = None;
+                    }
+                    if user {
+                        self.stick_bottom = true;
+                    }
+                }
+            }
+            "message_update" => {
+                let id = p["message"]["id"].as_str().unwrap_or_default();
+                if let Some(x) = open.messages.iter_mut().find(|x| x.id == id) {
+                    x.meta = p["message"]["meta"].clone();
+                }
+            }
+            "assistant_start" => self.live = Some(Live::default()),
+            "delta" => {
+                let l = self.live.get_or_insert_with(Live::default);
+                l.tool = None;
+                l.content.push_str(p["content"].as_str().unwrap_or_default());
+                l.reasoning.push_str(p["reasoning"].as_str().unwrap_or_default());
+            }
+            "progress" => {
+                if let Some(l) = self.live.as_mut() {
+                    l.tps = p["tps"].as_f64().unwrap_or(l.tps);
+                    l.tokens = p["tokens"].as_u64().unwrap_or(l.tokens);
+                }
+            }
+            "tool_pending" | "tool_start" => {
+                let name = p["name"].as_str().unwrap_or_default();
+                let l = self.live.get_or_insert_with(Live::default);
+                if kind == "tool_start" {
+                    l.content.clear();
+                    l.reasoning.clear();
+                }
+                l.tool = Some(serde_json::json!({"name": name, "arguments": p["arguments"].clone()}));
+            }
+            "tool_progress" => {
+                if let Some(l) = self.live.as_mut() {
+                    if let Some(t) = l.tool.as_mut() {
+                        t["progress"] = serde_json::json!(format!("{} / {}", p["done"], p["total"]));
+                    }
+                }
+            }
+            "assistant_done" => {
+                if let Ok(m) = serde_json::from_value::<Message>(p["message"].clone()) {
+                    open.messages.push(m);
+                }
+                if let Some(u) = p["ctx_used"].as_u64() {
+                    open.chat.ctx_used = u as _;
+                }
+                if let Some(b) = p["ctx_budget"].as_u64() {
+                    open.budget = b as u32;
+                }
+                self.live = None;
+            }
+            "assistant_failed" => self.live = None,
+            "notice" => {
+                self.notice = Some(match p["key"].as_str().unwrap_or_default() {
+                    "serverRestarting" => "The model server stopped; restarting it and trying again…".to_string(),
+                    "answerNow" => "Out of tool rounds: asking the model for its answer now.".to_string(),
+                    k => k.to_string(),
+                });
+            }
+            "title" => {
+                if let Some(t) = p["title"].as_str() {
+                    open.chat.title = t.to_string();
+                }
+            }
+            "tool_confirm" => {
+                self.confirm = Some(Confirm {
+                    id: p["id"].as_str().unwrap_or_default().into(),
+                    scope: p["scope"].as_str().unwrap_or_default().into(),
+                    command: p["command"].as_str().unwrap_or_default().into(),
+                    cwd: p["cwd"].as_str().unwrap_or_default().into(),
+                });
+                if !window.is_window_active() {
+                    #[cfg(windows)]
+                    if let Some(h) = hwnd(window) {
+                        crate::platform::flash_window(h);
+                    }
+                }
+            }
+            "tool_confirmed" => self.confirm = None,
+            "compressed" => {
+                if let Ok(v) = commands::get_chat(State(&self.st), chat_id.clone()) {
+                    if let Some(o) = self.open.as_mut() {
+                        o.messages = serde_json::from_value(v["messages"].clone()).unwrap_or_default();
+                        o.budget = v["budget"].as_u64().unwrap_or(o.budget as u64) as u32;
+                        if let Ok(c) = serde_json::from_value(v["chat"].clone()) {
+                            o.chat = c;
+                        }
+                    }
+                }
+            }
+            "ctx" => {
+                if let Some(u) = p["ctx_used"].as_u64() {
+                    open.chat.ctx_used = u as _;
+                }
+            }
+            "error" => {
+                let e = p["error"].as_str().unwrap_or("Something went wrong").to_string();
+                self.toast(e, true);
+            }
+            _ => {}
+        }
+        if self.stick_bottom {
+            self.chat_scroll.scroll_to_bottom();
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Keyboard
+    // ------------------------------------------------------------------------------------------
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let cmd = k.modifiers.control || k.modifiers.platform;
+        // global shortcuts
+        if cmd && k.key == "n" {
+            self.new_chat(None, window, cx);
+            return;
+        }
+        if cmd && k.key == "," {
+            self.page = Page::Settings;
+            cx.notify();
+            return;
+        }
+        if k.key == "escape" {
+            if self.confirm_delete.take().is_some() || self.assistant_menu || self.renaming.is_some() || self.editing.is_some() {
+                self.assistant_menu = false;
+                self.renaming = None;
+                self.editing = None;
+                cx.notify();
+                return;
+            }
+            if let Some(o) = &self.open {
+                if o.busy && self.page == Page::Chat {
+                    commands::stop_generation(self.s(), o.chat.id.clone());
+                    return;
+                }
+            }
+        }
+        // the focused editor gets the key
+        let paste = if cmd && k.key == "v" { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
+        let mut copy = None;
+        let mut result = None;
+        let mut which = "";
+        if let Some(r) = self.renaming.as_mut().filter(|e| e.focus.is_focused(window)) {
+            result = Some(r.key(k, paste.clone(), &mut copy));
+            which = "rename";
+        } else if let Some((_, e)) = self.editing.as_mut().filter(|(_, e)| e.focus.is_focused(window)) {
+            result = Some(e.key(k, paste.clone(), &mut copy));
+            which = "edit";
+        } else if self.composer.focus.is_focused(window) {
+            result = Some(self.composer.key(k, paste.clone(), &mut copy));
+            which = "composer";
+        } else if self.search.focus.is_focused(window) {
+            result = Some(self.search.key(k, paste.clone(), &mut copy));
+            which = "search";
+        } else if self.hf_query.focus.is_focused(window) {
+            result = Some(self.hf_query.key(k, paste.clone(), &mut copy));
+            which = "hf";
+        } else {
+            for (name, e) in self.fields.iter_mut() {
+                if e.focus.is_focused(window) {
+                    result = Some(e.key(k, paste.clone(), &mut copy));
+                    which = name;
+                    break;
+                }
+            }
+            if result.is_none() {
+                let editors = self.assistant_edits.iter_mut().flat_map(|(a, b)| [a, b]).chain(self.project_edits.iter_mut().map(|(_, e)| e));
+                for e in editors {
+                    if e.focus.is_focused(window) {
+                        result = Some(e.key(k, paste.clone(), &mut copy));
+                        which = "settings";
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(c) = copy {
+            cx.write_to_clipboard(ClipboardItem::new_string(c));
+        }
+        match (which, result) {
+            ("composer", Some(Edit::Submit)) => self.send(window, cx),
+            ("rename", Some(Edit::Submit)) => self.finish_rename(cx),
+            ("edit", Some(Edit::Submit)) => self.finish_edit(cx),
+            ("search", Some(Edit::Changed)) => self.update_search(),
+            ("hf", Some(Edit::Submit)) => self.search_hf(cx),
+            (_, Some(Edit::Changed)) if !which.is_empty() && which != "composer" && which != "rename" && which != "edit" && which != "hf" => self.settings_dirty = true,
+            _ => {}
+        }
+        if result.is_some_and(|r| r != Edit::Ignored) {
+            cx.stop_propagation();
+        }
+        cx.notify();
+    }
+
+    fn update_search(&mut self) {
+        let q = self.search.text.trim().to_lowercase();
+        self.search_hits = if q.is_empty() {
+            None
+        } else {
+            let mut hits: HashSet<String> = commands::search_chats(self.s(), q.clone()).unwrap_or_default().into_iter().collect();
+            hits.extend(self.chats.iter().filter(|c| c.title.to_lowercase().contains(&q)).map(|c| c.id.clone()));
+            Some(hits)
+        };
+    }
+
+    pub fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        if let (Some(r), Some(o)) = (self.renaming.take(), self.open.as_mut()) {
+            let title = r.text.trim().to_string();
+            if !title.is_empty() {
+                o.chat.title = title.clone();
+                let id = o.chat.id.clone();
+                if let Err(e) = commands::rename_chat(State(&self.st), id, title) {
+                    self.toast(e, true);
+                }
+                self.refresh_lists();
+            }
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Sidebar
+    // ------------------------------------------------------------------------------------------
+
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let nav = |id: &'static str, name: &'static str, label: &'static str, page: Page, me: &Self, cx: &mut Context<Self>| {
+            let on = me.page == page;
+            let hover = t.surface3;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(9.))
+                .text_size(px(13.5))
+                .cursor_pointer()
+                .when(on, |d| d.bg(t.surface2).text_color(t.text).font_weight(FontWeight::MEDIUM))
+                .when(!on, move |d| d.text_color(t.text2).hover(move |s| s.bg(hover)))
+                .child(icon(name, 17., if on { t.accent } else { t.text3 }))
+                .child(label)
+                .on_click(cx.listener(move |me, _, _, cx| {
+                    me.page = page;
+                    me.page_scroll = ScrollHandle::new();
+                    if page == Page::Models {
+                        me.refresh_models();
+                    }
+                    if page == Page::Settings {
+                        me.mcp = commands::mcp_status(me.s());
+                        me.api_line = commands::api_status(me.s());
+                    }
+                    cx.notify();
+                }))
+        };
+
+        let open_id = self.open.as_ref().map(|o| o.chat.id.clone());
+        let busy_ids: HashSet<String> = self.st.generations.lock().keys().cloned().collect();
+        let projects: HashMap<String, String> = self.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let shown: Vec<Chat> = self.chats.iter().filter(|c| self.search_hits.as_ref().is_none_or(|h| h.contains(&c.id))).cloned().collect();
+
+        let mut list = div().flex().flex_col().gap(px(1.));
+        let mut last_pinned = None;
+        for c in shown {
+            if last_pinned != Some(c.pinned) {
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text3)
+                        .child(if c.pinned { "PINNED" } else { "CHATS" }),
+                );
+                last_pinned = Some(c.pinned);
+            }
+            let on = open_id.as_deref() == Some(c.id.as_str());
+            let id = c.id.clone();
+            let hover = t.surface3;
+            let busy = busy_ids.contains(&c.id);
+            let project = c.project_id.as_ref().and_then(|p| projects.get(p)).cloned();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("chat-{}", c.id)))
+                    .group("row")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.surface2))
+                    .when(!on, move |d| d.hover(move |s| s.bg(hover)))
+                    .child(if busy { widgets::dot(t.glow, 7.).into_any_element() } else { icon(if project.is_some() { "folder" } else { "chat" }, 15., t.text3).into_any_element() })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .text_color(if on { t.text } else { t.text2 })
+                            .child(c.title.clone()),
+                    )
+                    .when_some(project, |d, p| d.tooltip(widgets::tip(vec![format!("Project: {p}")], t.dark)))
+                    .on_click(cx.listener(move |me, _, window, cx| {
+                        me.open_chat(&id, cx);
+                        window.focus(&me.composer.focus);
+                    })),
+            );
+        }
+
+        let status = self.engine_status();
+        div()
+            .w(px(272.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(t.sidebar)
+            .border_r_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .child(img(widgets::logo()).size(px(30.)).rounded(px(7.)))
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).child("Lumen"))
+                    .child(div().ml_auto().child(widgets::chip(t, format!("v{}", self.version), t.text3))),
+            )
+            .child(
+                div().px(px(12.)).pb(px(8.)).child(
+                    widgets::icon_button("new-chat", "plus", "New chat", Kind::Primary, true, t)
+                        .w_full()
+                        .tooltip(widgets::tip(vec!["New chat".into(), "Ctrl+N".into()], t.dark))
+                        .on_click(cx.listener(|me, _, window, cx| me.new_chat(None, window, cx))),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .px(px(8.))
+                    .child(nav("nav-chat", "chat", "Chat", Page::Chat, self, cx))
+                    .child(nav("nav-models", "cube", "Models & engine", Page::Models, self, cx))
+                    .child(nav("nav-settings", "gear", "Settings", Page::Settings, self, cx))
+                    .child(nav("nav-about", "sparkle", "About & updates", Page::About, self, cx)),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .flex()
+                    .gap(px(6.))
+                    .child(div().flex_1().child(self.search.field("search", t, window).h(px(32.))))
+                    .child(
+                        widgets::icon_button("open-folder", "folder", "", Kind::Secondary, true, t)
+                            .h(px(32.))
+                            .tooltip(widgets::tip(vec!["Open a folder as a project".into(), "The model can read, search and edit its files".into()], t.dark))
+                            .on_click(cx.listener(|me, _, _, cx| me.pick_project(cx))),
+                    ),
+            )
+            .child(div().id("chat-list").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(8.)).child(list))
+            .child(
+                div()
+                    .id("engine-foot")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|me, _, _, cx| {
+                        me.page = Page::Models;
+                        me.refresh_models();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.5))
+                            .child(widgets::dot(status.1, 8.))
+                            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status.0)),
+                    )
+                    .child(div().text_size(px(11.)).text_color(t.text3).child("Made by Akulav")),
+            )
+    }
+
+    /// (text, colour) for the engine's state.
+    pub fn engine_status(&self) -> (String, gpui::Rgba) {
+        let t = self.theme;
+        let i = &self.info;
+        let model = i.model.clone().unwrap_or_default().trim_end_matches(".gguf").to_string();
+        match i.state.as_str() {
+            "ready" => (model, t.good),
+            "starting" => (format!("Loading {model}… {:.0}%", i.progress * 100.0), t.warn),
+            "runtime" => (i.message.clone(), t.warn),
+            "error" => ("Engine error: see Models".into(), t.bad),
+            _ if i.idle_unloaded_min > 0 => (format!("Unloaded after {} idle min", i.idle_unloaded_min), t.text3),
+            _ => ("No model loaded".into(), t.text3),
+        }
+    }
+
+    pub fn pick_project(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        self.run(cx, async move { commands::pick_folder().await }, move |me, folder, cx| {
+            let Some(folder) = folder else { return };
+            match commands::open_folder(app.clone(), State(&me.st), folder) {
+                Ok(v) => {
+                    let pid = v["project"]["id"].as_str().map(str::to_string);
+                    match commands::create_chat(State(&me.st), pid, None) {
+                        Ok(c) => {
+                            me.refresh_lists();
+                            if let Some(id) = c["id"].as_str() {
+                                let id = id.to_string();
+                                me.open_chat(&id, cx);
+                            }
+                        }
+                        Err(e) => me.toast(e, true),
+                    }
+                    let name = v["project"]["name"].as_str().unwrap_or("the folder").to_string();
+                    me.toast(if v["created"] == true { format!("{name}: indexing its files for the model") } else { format!("Working in {name}") }, false);
+                }
+                Err(e) => me.toast(e, true),
+            }
+        });
+    }
+
+    fn on_drop(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        for p in paths {
+            if p.is_dir() {
+                match commands::open_folder(self.app.clone(), State(&self.st), p.to_string_lossy().into_owned()) {
+                    Ok(v) => {
+                        let pid = v["project"]["id"].as_str().map(str::to_string);
+                        let name = v["project"]["name"].as_str().unwrap_or("the folder").to_string();
+                        // the open chat (if it hasn't started elsewhere) works in that folder; else a new chat does
+                        let reuse = self.open.as_ref().filter(|o| !o.busy && (o.messages.is_empty() || o.chat.project_id.is_none())).map(|o| o.chat.id.clone());
+                        match reuse {
+                            Some(cid) => match commands::set_chat_project(State(&self.st), cid.clone(), pid) {
+                                Ok(()) => {
+                                    self.refresh_lists();
+                                    self.open_chat(&cid, cx);
+                                }
+                                Err(e) => self.toast(e, true),
+                            },
+                            None => {
+                                if let Ok(c) = commands::create_chat(State(&self.st), pid, None) {
+                                    self.refresh_lists();
+                                    if let Some(id) = c["id"].as_str() {
+                                        let id = id.to_string();
+                                        self.open_chat(&id, cx);
+                                    }
+                                }
+                            }
+                        }
+                        self.toast(format!("Working in {name}"), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            } else if p.is_file() {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.attachments.push(crate::chat::Attachment { name, path: Some(p.to_string_lossy().into_owned()), data: None });
+                self.page = Page::Chat;
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_toasts(&self) -> impl IntoElement {
+        let t = self.theme;
+        div().absolute().bottom(px(18.)).right(px(18.)).flex().flex_col().gap(px(8.)).max_w(px(440.)).children(self.toasts.iter().map(|toast| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(t.surface2)
+                .border_1()
+                .border_color(if toast.bad { t.bad } else { t.line2 })
+                .shadow_lg()
+                .text_size(px(13.))
+                .child(icon(if toast.bad { "warn" } else { "check" }, 16., if toast.bad { t.bad } else { t.good }))
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(toast.text.clone()))
+        }))
+    }
+}
+
+fn m_is_tool(msgs: &[Message]) -> bool {
+    msgs.last().is_some_and(|m| m.role == "tool")
+}
+
+#[cfg(windows)]
+pub fn hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+impl Render for Lumen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let page = match self.page {
+            Page::Chat => self.render_chat(window, cx).into_any_element(),
+            Page::Models => self.render_models(window, cx).into_any_element(),
+            Page::Settings => self.render_settings(window, cx).into_any_element(),
+            Page::About => self.render_about(window, cx).into_any_element(),
+        };
+        let sidebar = self.render_sidebar(window, cx);
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .key_context("Lumen")
+            .on_key_down(cx.listener(Self::on_key))
+            // files dropped on the window are attached; a dropped folder becomes the chat's project
+            .on_drop(cx.listener(|me, paths: &gpui::ExternalPaths, _, cx| me.on_drop(paths.paths().to_vec(), cx)))
+            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.border_2().border_color(t.brand_a))
+            .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| {
+                if me.assistant_menu {
+                    me.assistant_menu = false;
+                    cx.notify();
+                }
+            }))
+            .size_full()
+            .relative()
+            .flex()
+            .bg(t.bg)
+            .text_color(t.text)
+            .font_family(FONT)
+            .child(sidebar)
+            .child(div().flex_1().min_w(px(0.)).h_full().child(page))
+            .child(self.render_toasts())
+            .when_some(self.confirm_delete.clone(), |d, (kind, id)| d.child(self.render_delete_dialog(kind, id, cx)))
+    }
+}
+
+impl Lumen {
+    fn render_delete_dialog(&self, kind: String, id: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let (title, body) = match kind.as_str() {
+            "chat" => ("Delete this chat?", "Its messages are deleted for good."),
+            "model" => ("Delete this model?", "The file is removed from the models folder; you can download it again."),
+            _ => ("Delete?", ""),
+        };
+        div()
+            .id("modal")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000080))
+            .child(
+                widgets::card(t)
+                    .w(px(420.))
+                    .shadow_lg()
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_size(px(13.)).text_color(t.text2).child(body))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(widgets::button("cancel-del", "Cancel", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                                me.confirm_delete = None;
+                                cx.notify();
+                            })))
+                            .child(widgets::button("do-del", "Delete", Kind::Danger, true, t).on_click(cx.listener(move |me, _, _, cx| {
+                                me.confirm_delete = None;
+                                match kind.as_str() {
+                                    "chat" => {
+                                        if let Err(e) = commands::delete_chat(State(&me.st), id.clone()) {
+                                            me.toast(e, true);
+                                        }
+                                        if me.open.as_ref().is_some_and(|o| o.chat.id == id) {
+                                            me.open = None;
+                                            me.live = None;
+                                        }
+                                        me.refresh_lists();
+                                        if let Some(first) = me.chats.first().map(|c| c.id.clone()) {
+                                            me.open_chat(&first, cx);
+                                        }
+                                    }
+                                    "model" => {
+                                        let app = me.app.clone();
+                                        let file = id.clone();
+                                        me.run(cx, async move { commands::delete_model(app, file).await }, |me, r, _| {
+                                            if let Err(e) = r {
+                                                me.toast(e, true);
+                                            }
+                                            me.refresh_models();
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                                cx.notify();
+                            }))),
+                    ),
+            )
+    }
+}

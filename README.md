@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="ui/logo.png" alt="Lumen" width="128" height="128">
+<img src="src-tauri/assets/logo.png" alt="Lumen" width="128" height="128">
 
 # Lumen
 
@@ -15,7 +15,7 @@ No cloud. No telemetry. No setup to babysit. One file per system that installs a
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=flat-square&logo=apple&logoColor=white)
-![Rust](https://img.shields.io/badge/made%20with-Rust%20%2B%20Tauri-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Rust](https://img.shields.io/badge/made%20with-Rust%20%2B%20GPUI-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-source--available-5c6270?style=flat-square)
 
 [Download](#%EF%B8%8F-download) · [Features](#-features) · [Getting started](#-getting-started) · [MCP servers](#-mcp-servers) · [Data](#-where-your-data-lives) · [Privacy](#-privacy-and-safety) · [Docs](#-documentation)
@@ -33,7 +33,7 @@ One file per system. The same file installs Lumen the first time and updates it 
 | Platform | File | Notes |
 | :-- | :-- | :-- |
 | 🪟 **Windows 10 / 11** (x64) | [`Lumen-setup.exe`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-setup.exe) | Asks where to install (English / Romanian). No admin rights needed. |
-| 🐧 **Linux** (x64) | [`lumen-linux-x64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-linux-x64) | WebKitGTK 4.1 desktop |
+| 🐧 **Linux** (x64) | [`lumen-linux-x64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-linux-x64) | X11 or Wayland desktop, Vulkan-capable graphics driver |
 | 🍎 **macOS** (Apple Silicon) | [`lumen-macos-arm64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-macos-arm64) | macOS 11+ |
 
 Every release also ships `SHA256SUMS.txt` so you can verify your download.
@@ -65,8 +65,11 @@ Every release also ships `SHA256SUMS.txt` so you can verify your download.
 
 ### 💬 Chats & models
 - Chats saved, titled, pinned, searched and exported; a **Think** toggle shows the reasoning live.
-- Curated picks for 16 GB cards, any GGUF from Hugging Face, resumable downloads, automatic context size.
-- Live GPU / CPU / VRAM / tokens-per-second telemetry. English and Romanian.
+- Curated picks from no GPU up to 24 GB cards, any GGUF from Hugging Face, resumable downloads, automatic context size.
+- **Picks the engine and GPU itself**: CUDA for NVIDIA, Vulkan for AMD / Intel, Metal on Macs; every discrete card is
+  used (several cards share the layers and their VRAM adds up), integrated GPUs beside them and software renderers are
+  left out, NPUs are detected and shown. Each model gets a "runs on your GPU / GPU + RAM / too big" badge.
+- Live GPU / CPU / VRAM / tokens-per-second telemetry. Replies in English or Romanian.
 
 </td>
 <td width="50%" valign="top">
@@ -74,7 +77,8 @@ Every release also ships `SHA256SUMS.txt` so you can verify your download.
 ### 🔄 Always up to date
 - **You choose the install folder** once; Lumen, your models and chats live there.
 - **One-click updates** of Lumen and llama.cpp from GitHub, verified with SHA-256, into the same folder.
-- The engine stops with Lumen, even if Lumen crashes. Close to tray, idle unload.
+- The engine stops with Lumen, even if Lumen crashes. Idle unload frees the VRAM.
+- A native window drawn on the GPU (GPUI) with the system's own title bar: no browser engine inside.
 
 </td>
 </tr>
@@ -147,8 +151,8 @@ folder.
 | :-- | :-- |
 | `LumenData/models/` | downloaded models (and the embedding model) |
 | `LumenData/runtime/` | the llama.cpp engine |
-| `LumenData/data/` | chats (SQLite), settings, logs, backups of edited project files |
-| `LumenData/webview/` | the window's own browser data (Windows/Linux; macOS keeps it in `~/Library/WebKit`) |
+| `LumenData/data/` | chats (SQLite), settings, backups of edited project files |
+| `LumenData/logs/` | Lumen's and llama-server's log |
 
 ## 🖥️ Command line
 
@@ -159,8 +163,7 @@ folder.
 | `--install-dir <folder>` | Linux / macOS: install into this folder without asking |
 | `--uninstall [--delete-data]` | Linux / macOS: remove the program and its menu entry / app (and the data) |
 
-Closing the window keeps Lumen and the loaded model running in the tray (menu bar on macOS); Settings → App →
-*Close to tray* turns that off.
+Closing the window ends Lumen and stops the engine. Starting Lumen while it already runs brings its window to the front.
 
 ## 🔒 Privacy and safety
 
@@ -196,11 +199,13 @@ The llama.cpp engine is offered the same way. A copy built from source never rep
 
 ### Building from source
 
-- **Windows:** `run.bat` installs missing tools with winget (Node, Rust, MSVC Build Tools, Inno Setup), builds
+- **Windows:** `run.bat` installs missing tools with winget (Rust, MSVC Build Tools, Inno Setup), builds
   `lumen.exe` and the setup into `dist\` and starts Lumen (`run.bat build` / `quick` / `dev` / `clean`).
-- **Any system:** `npm ci`, then `npx tauri build --no-bundle` → `src-tauri/target/release/lumen(.exe)`.
-  Linux needs `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
-- Tests: `cargo test --locked` in `src-tauri`; `node --check ui/app.js`.
+- **Any system:** `cargo build --release --locked` in `src-tauri` → `src-tauri/target/release/lumen(.exe)`, one
+  self-contained file. Linux needs `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev
+  libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev
+  libxcb-shape0-dev libxcb-render0-dev pkg-config`.
+- Tests: `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` in `src-tauri`.
 
 </details>
 
@@ -211,10 +216,9 @@ The llama.cpp engine is offered the same way. A copy built from source never rep
 
 ## 🙏 Credits
 
-Inference by [llama.cpp](https://github.com/ggml-org/llama.cpp). Built with [Tauri](https://tauri.app). Markdown by
-[marked](https://github.com/markedjs/marked), sanitising by [DOMPurify](https://github.com/cure53/DOMPurify), highlighting by
-[highlight.js](https://highlightjs.org) (bundled in `ui/vendor`, nothing loads from the internet). Tools from MCP servers
-follow the [Model Context Protocol](https://modelcontextprotocol.io).
+Inference by [llama.cpp](https://github.com/ggml-org/llama.cpp). The window is drawn with Zed's
+[GPUI](https://www.gpui.rs); icons are [Lucide](https://lucide.dev)-style line icons, Linux and macOS use the bundled
+[Inter](https://rsms.me/inter/) font. Tools from MCP servers follow the [Model Context Protocol](https://modelcontextprotocol.io).
 
 ---
 

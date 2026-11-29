@@ -1,36 +1,40 @@
 # CLAUDE.md – Lumen
 
 Lumen (made by Akulav) is a desktop app for chatting with local LLMs on **Windows, Linux (x86-64) and macOS (Apple
-Silicon)**. Tauri 2 shell + Rust backend + plain HTML/CSS/JS UI (no bundler). Inference runs in a `llama-server`
-child process (official llama.cpp build: Vulkan / CUDA / ROCm / CPU on Windows and Linux, Metal on macOS) that Lumen
-downloads and manages. Dev machine: Windows (RX 9070 XT 16 GB, 32 GB RAM, 4 GB page file).
+Silicon)**. Pure Rust: a GPUI window (`src-tauri/src/gui/`, Zed's GPU-drawn UI, the system's own title bar) on top of
+the backend. Inference runs in a `llama-server` child process (official llama.cpp build: Vulkan / CUDA / ROCm / CPU on
+Windows and Linux, Metal on macOS) that Lumen downloads and manages. Never assume the hardware: detection decides
+(`runtime::detect_hardware`), and tests use made-up device lists. (The folder is still called `src-tauri` so paths in
+the installer, workflows and updater stay put; Tauri itself is gone since 0.20.)
 
 ## Always: bump the version and prove it works
 The owner wants every change to ship as a release. For **every** change set (feature, fix, cleanup):
 1. Note it under `## [Unreleased]` in `CHANGELOG.md`, then `npm run version:bump` with `patch` (fixes/cleanup only),
    `minor` (anything user-visible added) or `major` (only when asked). Not optional, don't ask.
 2. Verify before saying it is done, and report each result honestly (paste the failure if one fails):
-   - `node --check ui\app.js` and `node --check ui\i18n.js`
-   - every `t("…")` key used in `app.js` exists in both `en` and `ro` in `ui/i18n.js` (`t("sev_" + x)` is a prefix)
-   - `cargo clippy --locked --all-targets` in `src-tauri` with zero warnings, and `cargo test --locked`
+   - `cargo clippy --locked --all-targets -- -D warnings` in `src-tauri` with zero warnings, and `cargo test --locked`
+     (low on RAM: add `-j 4`; on a full E: drive set `CARGO_TARGET_DIR` to another disk)
    - Linux/macOS-only code can't be built here: type-check `unix.rs` / `install.rs` with a scratch crate that includes
      them by `#[path]` (+ stubs for crate fns), `cargo clippy --target x86_64-unknown-linux-gnu` and
      `--target aarch64-apple-darwin -- -D warnings` (both std targets are installed); CI then builds all three
    - `scripts\*.ps1` parse and stay ASCII-only; workflow YAML parses if touched; the setup compiles if
      `src-tauri/installer` changed (`ISCC` is in `%LOCALAPPDATA%\Programs\Inno Setup 6`)
-   - UI changes: exercise them (browser pane, `window.__TAURI__` mocked, served over http – `file://` pages are static)
+   - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|settings|about`
+     opens that page first). Its `LumenData` sits next to the debug exe, so tests never touch a real install
    - backend behaviour reachable without a GPU model (web search, parsing, updater pieces…): call it for real once
 3. Commit as `Release vX.Y.Z: <short summary>`. Pushing (which publishes the release) stays the user's call; Claude's
    shell can't authenticate to GitHub anyway – the user pushes from GitHub Desktop.
 
 ## Build & run
-- `run.bat` (Windows) installs missing tools with winget (Node, Rust, MSVC Build Tools, Inno Setup per user), builds
+- `run.bat` (Windows) installs missing tools with winget (Rust, MSVC Build Tools, Inno Setup per user), builds
   `lumen.exe` and the setup, copies them to `dist\Lumen\Lumen.exe` and `dist\Lumen-setup.exe`, launches the exe.
   `run.bat build` (no launch) / `quick` (exe only) / `dev` / `clean`.
-- Any system: `npm ci` then `npx tauri build --no-bundle` → `src-tauri/target/release/lumen(.exe)`. Tauri bundling is
-  off (`bundle.active: false`): the release workflow makes the Windows setup; Linux/macOS programs install themselves.
-- Linux build deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev`.
-- `ui\` is **embedded in the exe at build time**: UI edits need a rebuild (or `run.bat dev`).
+- Any system: `cargo build --release --locked` in `src-tauri` → `src-tauri/target/release/lumen(.exe)`, one file (icons,
+  logo and the Inter font are embedded). The release workflow makes the Windows setup; Linux/macOS programs install
+  themselves. `run.bat dev` = `cargo run`.
+- Linux build deps (GPUI): `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev
+  libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev
+  libxcb-render0-dev pkg-config`. Node is only used for `npm run version:bump` / `release` (no npm packages).
 - Rust lives in `%USERPROFILE%\.cargo\bin`. git is not on PATH: use GitHub Desktop's
   `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`.
 
@@ -67,22 +71,22 @@ The owner wants every change to ship as a release. For **every** change set (fea
   `~/Applications/Lumen`) and builds `<folder>/Lumen.app` around a copy of itself (`src-tauri/installer/Info.plist` compiled in, icon.icns, quarantine removed, ad-hoc
   `codesign`) and `open`s it. `--here`, `--uninstall [--delete-data]`.
 - **Everything lives in the install folder** (owner's rule, like akulav-mc-launcher): `Paths::resolve` → `LumenData`
-  next to the program (macOS: next to Lumen.app, never inside it), including the webview's data (`LumenData/webview`,
-  set on the window in `main.rs`; macOS WKWebView can't be moved). The OS app-data folder only when that folder isn't
+  next to the program (macOS: next to Lumen.app, never inside it). The OS app-data folder only when that folder isn't
   writable. (Migrations from layouts before 0.15 were removed in 0.16.)
 - Linux/macOS: `--after-update` (the updater's relaunch) runs in place like `--here`.
 - **Updater** (`updater.rs`): checks 20 s after start + every 6 h (setting `check_updates`) and on demand; also offers
   newer llama.cpp builds. Install = download → SHA-256 against the release's `SHA256SUMS.txt` → Windows: start the setup
   detached with `/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LAUNCH=1 /DIR=<app dir> /LOG=…` and exit;
   Linux/macOS: swap the program (`.old` kept until next start), macOS re-signs the bundle, relaunch via `sh -c 'sleep 2;
-  …'` (the single-instance plugin would swallow an earlier start). A copy built here (`…/target/…` or `<repo>/dist/…`)
+  …'` (the single-instance check, `gui/single_instance.rs`, would hand an earlier start to the old copy). A copy built here (`…/target/…` or `<repo>/dist/…`)
   never updates itself (`self_built`). Nothing installs without the user confirming in the window.
 
 ## Platform code
 - `mod platform` = `win.rs` on Windows, `unix.rs` elsewhere (same functions): `Job` (Windows job object; Linux uses
   `PR_SET_PDEATHSIG` in `quiet`), `quiet(cmd)` (no console / parent-death signal – call it on every child process),
   `own_group` + `kill_tree`, `shell(command)`, `process_ram`, `process_cpu_time`, `available_memory_mb`,
-  `GpuMemCounter` (PDH on Windows; 0 elsewhere), `set_window_icons` (Windows only: Tauri sets only ICON_SMALL).
+  `GpuMemCounter` (PDH on Windows; 0 elsewhere), `npu_name`, and on Windows `set_window_icons` / `flash_window`
+  (taskbar flash when a reply finishes or a tool waits while Lumen is in the background).
 - Spawn children from async code (tokio worker threads): on Linux the death signal follows the spawning thread.
 - `runtime.rs`: `effective_backend` (macOS → `metal`), `asset_matches` per OS (`.zip` on Windows, `.tar.gz` elsewhere),
   `llama-server` without `.exe` off Windows; Linux children get `LD_LIBRARY_PATH` = the runtime folder.
@@ -90,7 +94,11 @@ The owner wants every change to ship as a release. For **every** change set (fea
   compute capability) and picks the `cuda-13` build (driver ≥ 13 and GPU ≥ 7.5) or `cuda-12`; the release's
   `cudart-…` file with the same ending (NVIDIA's DLLs / .so) is unpacked next to llama-server. No NVIDIA card here:
   `live_cuda_install` (ignored test) proves the download + unpack, not the speed.
-- No tray (Linux without app indicator) sets `state.no_tray`: closing the window then quits.
+- There is no tray: closing the window quits (shutdown stops every child process). A second start brings the running
+  window forward (`gui/single_instance.rs`: loopback port in `LumenData/instance.port`).
+- GPU choice: `runtime::offload_devices` → `LlmInfo.gpu_devices` → `--device` (every discrete card; iGPU only when
+  alone; never a software renderer). `vram_total` is the sum of those cards. `start_llm` retries once with
+  `--ctx-size 8192` when a load runs out of VRAM (`is_out_of_memory`).
 
 ## Working notes for Claude
 - Windows + PowerShell 5.1: no `&&`; read/write UTF-8 with `[IO.File]::ReadAllText/WriteAllText` (`Get-Content -Raw`
@@ -106,14 +114,17 @@ The owner wants every change to ship as a release. For **every** change set (fea
 ```
 run.bat, scripts/build.ps1   one-click Windows build (toolchain auto-install, Inno Setup)
 scripts/bump-version.ps1     version bump; release.ps1 pre-release checks + push; release-notes.ps1 CHANGELOG section
-scripts/installer-images.ps1 setup wizard pictures; scripts/vendor.js re-copies UI libs into ui/vendor (marked, DOMPurify,
-                             highlight.js, KaTeX + fonts, Mermaid – loaded on the first diagram)
+scripts/installer-images.ps1 setup wizard pictures
 .github/workflows/           ci.yml (3-OS checks), release.yml (tests → 3 builds → tag + release)
-ui/                          index.html, styles.css, app.js (all UI logic), i18n.js (EN/RO strings), vendor/
+src-tauri/assets/            icons/*.svg (UI line icons), fonts/ (Inter, Linux/macOS), logo.png – embedded in the exe
 src-tauri/installer/         lumen.iss, Romanian.isl, wizard-*.bmp (Windows setup); Info.plist (macOS app)
 src-tauri/src/
-  main.rs       app setup, tray (+ update entries), close-to-tray, macOS reopen, shutdown of child processes
-  commands.rs   every #[tauri::command] the UI calls (thin wrappers)
+  main.rs       start-up (runtime, hardware, autoload), the window, shutdown of child processes
+  host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
+  gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs,
+                settings_page.rs (+ About), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
+                icons), theme.rs (AutoNode tokens), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
+  commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server
   state.rs      AppState, Settings (serde-default JSON in LumenData/data/settings.json), Paths, logs
   db.rs         SQLite schema + queries (projects, chats, messages, chunks, files, stats)
@@ -139,8 +150,8 @@ src-tauri/src/
 ```
 
 ## Backend → UI events
-`server-status`, `metrics`, `download-progress`, `index-progress`, `update-status` (UpdateInfo),
-`update-prompt` (tray asked to update/check; the window confirms), `mcp-status` (MCP servers' state), `chat-event`
+Sent with `host::Emitter::emit` into a channel that `gui/app.rs` awaits (`on_events`): `server-status`, `metrics`, `download-progress`, `index-progress`, `update-status` (UpdateInfo),
+`update-prompt` (opens About), `reply-finished` (taskbar flash), `show-window` (second start), `mcp-status` (MCP servers' state), `chat-event`
 (`chat-event.kind`: busy, message, message_update, assistant_start, delta, progress, tool_pending,
 tool_start, tool_confirm / tool_confirmed (a process tool waits for the user; answered with `confirm_tool`),
 tool_progress (audit_code batches), assistant_done, assistant_failed, compress_progress, compressed, ctx, title, error).
@@ -152,16 +163,18 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   arrives (titles, summaries, research, other chats) – several GB for a 27B model. Past the commit limit that throws
   `std::bad_alloc` ("bad allocation"). `server::prompt_cache_mib` caps `--cache-ram` at ¼ of the free memory (≤ 4 GiB);
   llama-server skips a bigger state instead of allocating it. Don't remove the cap.
+- GPUI gotchas: one `Lumen` view owns all UI state; backend calls that wait go through `Lumen::run` (tokio task, result
+  handed back on the UI thread). Never block the UI thread on the network. Markdown blocks are cached per message id.
 - Prompt-cache friendliness: keep the system prompt and old messages byte-stable; per-message RAG context is stored in
   `meta.prompt_content` and re-sent identically.
 - Hardware-aware recommendations: `runtime::detect_hardware` (devices from `--list-devices`: discrete / integrated /
-  software) + installed RAM fill `LlmInfo`; app.js `modelFit` / `recommendModel` pick from the catalog (keep it ordered
-  best quality first). A fresh install has `backend: "auto"`, resolved at the first start by `runtime::auto_backend`.
+  software) + installed RAM fill `LlmInfo`; `gui/fit.rs` `model_fit` / `recommend` pick from the catalog (keep it
+  ordered best quality first). A fresh install has `backend: "auto"`, resolved at the first start by `runtime::auto_backend`.
 - Vision: a model's projector is `models/<stem>.mmproj.gguf` (`models::add_vision`); `start_llm` adds `--mmproj` (and
   `--no-mmproj-offload` when VRAM is tight) and sets `info.vision`. llama-server turns `--cache-reuse` off for it.
 - Attachments (`chat::take_attachments`): images copied to `data/attachments` (`meta.images`, sent as `image_url` data
   URLs by `build_messages`), file text in `meta.attached` (part of `prompt_content`). Regenerate/edit carry them over
-  (`SendOpts.keep`). Dropping a folder (`tauri://drag-drop`) opens its project (`open_folder`) as the chat's workspace.
+  (`SendOpts.keep`). Dropping a folder on the window (`Lumen::on_drop`) opens its project (`open_folder`) as the chat's workspace.
 - Assistants: `settings.assistants` (role + optional temperature), `chats.assistant_id`; `chat::system_prompt` and
   `gen_params_for` apply them.
 - Local API (`api.rs`): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers.
@@ -188,8 +201,11 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   crash (`recover` would otherwise restart the model the user just unloaded).
 - Idle auto-unload (`settings.idle_unload_min`, metrics.rs `check_idle`): anything using the chat model registers in
   `state.generations` or calls `state.touch()`.
-- All user-facing strings go in `ui/i18n.js` in both `en` and `ro`; the tray's few labels are in main.rs `tray_text`.
-- Branding: "Made by Akulav" in the sidebar, welcome screen, About, tray tooltip, exe/setup version info, macOS plist.
+- The window's text is English (the Romanian UI strings went with the web UI in 0.20; replies can still be Romanian:
+  Settings → Reply language). Keep new strings short and in the `gui/` file that shows them.
+- Branding: "Made by Akulav" in the sidebar, welcome screen, About, exe/setup version info (build.rs), macOS plist.
+- Design: `gui/theme.rs` = AutoNode tokens (`--bg #f4f6fa / #0a0c11`, accent `#2d6fe8`, brand gradient `#3a8dff → #5e5ce6`),
+  light and dark follow the system; Lumen's own touch is the warm `glow` colour for reasoning. `theme.rs` tests contrast.
 - Opt-in tests (`cargo test -- --ignored`): `install_pipeline…`-style network tests, `live_llama_server_telemetry`
   (`LUMEN_TEST_SERVER`, `LUMEN_TEST_MODEL`), `live_windows_update` (`LUMEN_TEST_SETUP`, `LUMEN_TEST_DIR`), `live_code_tools`.
 
