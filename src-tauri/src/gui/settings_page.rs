@@ -1,13 +1,24 @@
-//! Settings (chat, engine, web, assistants, local API, MCP, data) and About & updates. Switches and choices
-//! apply at once; text fields apply with "Save changes".
+//! Settings, one tab per area (TABS), and About & updates. Switches and choices apply at once; text fields apply
+//! with "Save changes".
 
-use gpui::{div, img, prelude::*, px, Context, FontWeight, SharedString, Window};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ScrollHandle, SharedString, Window};
 
 use super::app::Lumen;
 use super::widgets::{self, Editor, Kind};
 use crate::commands;
 use crate::host::State;
 use crate::state::Assistant;
+
+/// Settings' tabs: (key, icon, name). `Lumen::settings_tab` holds the open one.
+pub const TABS: [(&str, &str, &str); 7] = [
+    ("chat", "chat", "Chat"),
+    ("engine", "server", "Engine"),
+    ("assistants", "user", "Assistants"),
+    ("tools", "globe", "Web & tools"),
+    ("projects", "folder", "Projects"),
+    ("api", "plug", "Local API"),
+    ("system", "gear", "System"),
+];
 
 impl Lumen {
     pub fn reload_settings_fields(&mut self, cx: &mut Context<Self>) {
@@ -125,7 +136,8 @@ impl Lumen {
         macro_rules! choice {
             ($id:literal, $field:ident, $opts:expr, $cur:expr) => {{
                 let (row, items) = widgets::segmented($id, $opts, &$cur, t);
-                row.children(items.into_iter().map(|(v, el)| {
+                // (in a row of its own, so it's as wide as its choices instead of the whole card)
+                div().flex().child(row.children(items.into_iter().map(|(v, el)| {
                     el.on_click(cx.listener(move |me, _, _, cx| {
                         #[allow(irrefutable_let_patterns)]
                         if let Ok(x) = v.parse() {
@@ -133,168 +145,243 @@ impl Lumen {
                             me.save_settings(cx);
                         }
                     }))
-                }))
+                })))
             }};
         }
 
-        let chat = widgets::card(t)
-            .child(widgets::section_title(t, "chat", "Chat", "How replies are written"))
-            .child(label("Reply language"))
-            .child(choice!("reply-lang", reply_lang, vec![("auto", "Same as my message".to_string()), ("en", "English".into()), ("ro", "Romanian".into())], s.reply_lang))
-            .child(label("Temperature (creativity)"))
-            .child(choice!("temp", temperature, vec![("0.2", "Precise 0.2".to_string()), ("0.5", "Balanced 0.5".into()), ("0.7", "Default 0.7".into()), ("1", "Creative 1.0".into())], fmt_f(s.temperature)))
-            .child(label("Top-p"))
-            .child(choice!("top-p", top_p, vec![("0.8", "0.8".to_string()), ("0.9", "0.9".into()), ("0.95", "0.95".into()), ("1", "1.0".into())], fmt_f(s.top_p)))
-            .child(switch!("thinking", thinking, "Think by default", "New messages start with Think on (slower, better for hard questions)"))
-            .child(label("Compress older messages when the context is this full"))
-            .child(choice!("compress", compress_at, vec![("0.6", "60%".to_string()), ("0.75", "75%".into()), ("0.85", "85%".into()), ("0.95", "95%".into())], fmt_f(s.compress_at)))
-            .child(switch!("semantic", semantic_search, "Semantic search in projects", "Embeddings on the CPU help the model find relevant files (a small extra model)"))
-            .child(label("Custom instructions"))
-            .child(self.boxed_field("custom_instructions", window).min_h(px(80.)));
+        // a label above its control
+        macro_rules! field {
+            ($text:expr, $control:expr) => {
+                div().flex().flex_col().gap(px(6.)).child(label($text)).child($control)
+            };
+        }
+        let note = |text: &str| div().text_size(px(12.)).text_color(t.text3).child(text.to_string());
 
-        let engine = widgets::card(t)
-            .child(widgets::section_title(t, "server", "Engine", "Applies the next time a model loads"))
-            .child(label("Context size"))
-            .child(choice!("ctx", ctx_size, vec![("0", "Auto (fit VRAM)".to_string()), ("8192", "8k".into()), ("16384", "16k".into()), ("32768", "32k".into()), ("65536", "64k".into()), ("131072", "128k".into())], s.ctx_size.to_string()))
-            .child(label("KV cache precision"))
-            .child(choice!("kv", kv_cache, vec![("f16", "f16 (best)".to_string()), ("q8_0", "q8_0 (half the memory)".into()), ("q4_0", "q4_0 (smallest)".into())], s.kv_cache))
-            .child(label("MoE expert layers kept in RAM (0 = let --fit decide)"))
-            .child(choice!("moe", n_cpu_moe, vec![("0", "Auto".to_string()), ("8", "8".into()), ("16", "16".into()), ("32", "32".into()), ("99", "All".into())], s.n_cpu_moe.to_string()))
-            .child(switch!("autoload", autoload_model, "Load the last model at start", "Lumen is ready to chat as soon as it opens"))
-            .child(label("Unload the model after being idle"))
-            .child(choice!("idle", idle_unload_min, vec![("0", "Never".to_string()), ("10", "10 min".into()), ("30", "30 min".into()), ("60", "1 hour".into())], s.idle_unload_min.to_string()));
-
-        let web = widgets::card(t)
-            .child(widgets::section_title(t, "globe", "Web search", "Official search APIs only"))
-            .child(choice!("provider", search_provider, vec![("duckduckgo", "DuckDuckGo + Wikipedia".to_string()), ("wikipedia", "Wikipedia".into()), ("brave", "Brave".into()), ("tavily", "Tavily".into()), ("searxng", "SearXNG".into())], s.search_provider))
-            .when(s.search_provider == "brave" || s.search_provider == "tavily", |d| d.child(label("API key")).child(self.boxed_field("search_key", window)))
-            .when(s.search_provider == "searxng", |d| d.child(label("SearXNG address")).child(self.boxed_field("searxng_url", window)));
-
-        let mut assistants = widgets::card(t).child(
-            div()
-                .flex()
-                .items_center()
-                .child(widgets::section_title(t, "user", "Assistants", "Standing instructions you pick per chat (the button in the chat's header)"))
-                .child(widgets::icon_button("add-assistant", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
-                    let n = Editor::new(cx, "Name", false);
-                    let i = Editor::new(cx, "Instructions: who it is and how it answers", true);
-                    window.focus(&n.focus);
-                    me.assistant_edits.push((n, i));
-                    me.settings_dirty = true;
-                    cx.notify();
-                }))),
-        );
-        for (i, (n, ins)) in self.assistant_edits.iter().enumerate() {
-            let name = n.render(("as-name", i), t, window).h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.surface2).border_1().border_color(t.line2);
-            let body = ins.render(("as-ins", i), t, window).min_h(px(54.)).p(px(10.)).rounded(px(8.)).bg(t.surface2).border_1().border_color(t.line2);
-            assistants = assistants.child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().flex().flex_col().gap(px(6.)).child(name).child(body))
-                    .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).on_click(cx.listener(move |me, _, _, cx| {
-                        if i < me.assistant_edits.len() {
-                            me.assistant_edits.remove(i);
+        let tab = self.settings_tab;
+        let body: Vec<AnyElement> = match tab {
+            "engine" => vec![
+                widgets::card(t)
+                    .child(widgets::section_title(t, "power", "Loading", "When the model takes up memory"))
+                    .child(switch!("load-at-start", load_model_at_start, "Load the last model when Lumen starts", "Off: it loads with your first message, or from Models"))
+                    .child(field!("Unload the model after being idle", choice!("idle", idle_unload_min, vec![("0", "Never".to_string()), ("10", "10 min".into()), ("30", "30 min".into()), ("60", "1 hour".into())], s.idle_unload_min.to_string())))
+                    .child(note("An unloaded model comes back by itself with the next message."))
+                    .into_any_element(),
+                widgets::card(t)
+                    .child(widgets::section_title(t, "server", "Engine", "Applies the next time a model loads"))
+                    .child(field!("Context size", choice!("ctx", ctx_size, vec![("0", "Auto (fit VRAM)".to_string()), ("8192", "8k".into()), ("16384", "16k".into()), ("32768", "32k".into()), ("65536", "64k".into()), ("131072", "128k".into())], s.ctx_size.to_string())))
+                    .child(field!("KV cache precision", choice!("kv", kv_cache, vec![("f16", "f16 (best)".to_string()), ("q8_0", "q8_0 (half the memory)".into()), ("q4_0", "q4_0 (smallest)".into())], s.kv_cache)))
+                    .child(field!("MoE expert layers kept in RAM", choice!("moe", n_cpu_moe, vec![("0", "Auto".to_string()), ("8", "8".into()), ("16", "16".into()), ("32", "32".into()), ("99", "All".into())], s.n_cpu_moe.to_string())))
+                    .child(note("Auto lets llama.cpp's --fit decide how much of a mixture-of-experts model stays on the GPU."))
+                    .into_any_element(),
+            ],
+            "assistants" => {
+                let mut card = widgets::card(t).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "user", "Assistants", "Standing instructions you pick per chat, from the chat's header")))
+                        .child(widgets::icon_button("add-assistant", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
+                            let n = Editor::new(cx, "Name", false);
+                            let i = Editor::new(cx, "Instructions: who it is and how it answers", true);
+                            window.focus(&n.focus);
+                            me.assistant_edits.push((n, i));
                             me.settings_dirty = true;
-                        }
-                        cx.notify();
-                    }))),
-            );
-        }
-
-        let api = widgets::card(t)
-            .child(widgets::section_title(t, "plug", "Local API", "An OpenAI-compatible endpoint for other programs on this PC"))
-            .child(switch!("api-on", api_enabled, "Enable the local API", self.api_line.clone()))
-            .child(switch!("api-lan", api_lan, "Allow other devices on the network", "Needs an API key; off: only this computer"))
-            .child(div().flex().gap(px(10.)).child(div().w(px(140.)).flex().flex_col().gap(px(4.)).child(label("Port")).child(self.boxed_field("api_port", window))).child(div().flex_1().flex().flex_col().gap(px(4.)).child(label("API key")).child(self.boxed_field("api_key", window))));
-
-        let mcp_rows: Vec<(String, String)> = self.mcp["servers"].as_array().or(self.mcp.as_array()).map(|a| a.iter().map(|s| (s["name"].as_str().unwrap_or("?").to_string(), s["state"].as_str().or(s["status"].as_str()).unwrap_or("").to_string())).collect()).unwrap_or_default();
-        let mcp = widgets::card(t)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(widgets::section_title(t, "plug", "MCP servers", "Tools from Model Context Protocol servers; each call asks first unless the server has \"trust\": true"))
-                    .child(widgets::button("mcp-re", "Reconnect", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
-                        commands::mcp_reconnect(me.app.clone(), State(&me.st));
-                        cx.notify();
-                    }))),
-            )
-            .children(mcp_rows.into_iter().map(|(n, s)| div().flex().gap(px(8.)).text_size(px(12.5)).child(widgets::dot(if s == "ready" || s == "connected" { t.good } else if s.contains("error") || s == "failed" { t.bad } else { t.warn }, 8.)).child(n).child(div().text_color(t.text3).child(s))))
-            .child(self.boxed_field("mcp_config", window).min_h(px(90.)).font_family(super::theme::MONO));
-
-        let mut projects = widgets::card(t).child(
-            div()
-                .flex()
-                .items_center()
-                .child(widgets::section_title(t, "folder", "Projects", "Folders the model can work in: drop one on the window or use the folder button in the sidebar"))
-                .child(widgets::icon_button("add-project", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| me.pick_project(cx)))),
-        );
-        if self.projects.is_empty() {
-            projects = projects.child(div().text_size(px(12.5)).text_color(t.text3).child("No projects yet."));
-        }
-        for (i, p) in self.projects.clone().into_iter().enumerate() {
-            let stats = commands::get_project(self.s(), p.id.clone()).unwrap_or_default();
-            let indexing = stats["indexing"].as_bool().unwrap_or(false);
-            let note = format!(
-                "{} · {} files, {} chunks{}",
-                p.folder,
-                stats["stats"]["files"].as_i64().unwrap_or(0),
-                stats["stats"]["chunks"].as_i64().unwrap_or(0),
-                if indexing { " · indexing…" } else { "" }
-            );
-            let (pid1, pid2, folder) = (p.id.clone(), p.id.clone(), p.folder.clone());
-            let editor = self.project_edits.iter().find(|(id, _)| *id == p.id).map(|(_, e)| e.render(("proj-ins", i), t, window).min_h(px(44.)).p(px(10.)).rounded(px(8.)).bg(t.surface2).border_1().border_color(t.line2));
-            projects = projects.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(t.line)
-                    .child(
+                            cx.notify();
+                        }))),
+                );
+                if self.assistant_edits.is_empty() {
+                    card = card.child(note("No assistants yet. Add one to give a chat a role, like a translator or a code reviewer."));
+                }
+                for (i, (n, ins)) in self.assistant_edits.iter().enumerate() {
+                    let name = n.render(("as-name", i), t, window).h(px(34.)).px(px(12.)).flex().items_center().rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2).font_weight(FontWeight::MEDIUM);
+                    let body = ins.render(("as-ins", i), t, window).min_h(px(64.)).p(px(12.)).rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2);
+                    card = card.child(
                         div()
                             .flex()
-                            .items_center()
                             .gap(px(8.))
-                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(11.5)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(note)))
-                            .child(widgets::icon_button(("proj-open", i), "folder", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Open the folder".into()], t.dark)).on_click(move |_, _, _| {
-                                let _ = commands::open_path(folder.clone());
-                            }))
-                            .child(widgets::icon_button(("proj-reindex", i), "refresh", "", Kind::Ghost, !indexing, t).tooltip(widgets::tip(vec!["Index again".into(), "After big changes made outside Lumen".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
-                                commands::reindex_project(me.app.clone(), pid1.clone());
-                                me.toast("Indexing the project again…", false);
-                                cx.notify();
-                            })))
-                            .child(widgets::icon_button(("proj-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove the project".into(), "Its chats stay; the folder is not touched".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
-                                if let Err(e) = commands::delete_project(State(&me.st), pid2.clone()) {
-                                    me.toast(e, true);
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(t.line)
+                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(8.)).child(name).child(body))
+                            .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                                if i < me.assistant_edits.len() {
+                                    me.assistant_edits.remove(i);
+                                    me.settings_dirty = true;
                                 }
-                                me.refresh_lists();
-                                me.reload_settings_fields(cx);
                                 cx.notify();
                             }))),
-                    )
-                    .children(editor),
-            );
-        }
+                    );
+                }
+                vec![card.into_any_element()]
+            }
+            "tools" => {
+                let mcp_rows: Vec<(String, String)> = self.mcp["servers"].as_array().or(self.mcp.as_array()).map(|a| a.iter().map(|s| (s["name"].as_str().unwrap_or("?").to_string(), s["state"].as_str().or(s["status"].as_str()).unwrap_or("").to_string())).collect()).unwrap_or_default();
+                let no_servers = mcp_rows.is_empty();
+                vec![
+                    widgets::card(t)
+                        .child(widgets::section_title(t, "globe", "Web search", "Used when Web is on in a chat; official search APIs only"))
+                        .child(field!("Search with", choice!("provider", search_provider, vec![("duckduckgo", "DuckDuckGo + Wikipedia".to_string()), ("wikipedia", "Wikipedia".into()), ("brave", "Brave".into()), ("tavily", "Tavily".into()), ("searxng", "SearXNG".into())], s.search_provider)))
+                        .when(s.search_provider == "brave" || s.search_provider == "tavily", |d| d.child(field!("API key", self.boxed_field("search_key", window))))
+                        .when(s.search_provider == "searxng", |d| d.child(field!("SearXNG address", self.boxed_field("searxng_url", window))))
+                        .into_any_element(),
+                    widgets::card(t)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from Model Context Protocol servers")))
+                                .child(widgets::button("mcp-re", "Reconnect", Kind::Secondary, !no_servers, t).on_click(cx.listener(|me, _, _, cx| {
+                                    commands::mcp_reconnect(me.app.clone(), State(&me.st));
+                                    cx.notify();
+                                }))),
+                        )
+                        .when(no_servers, |d| d.child(note("No servers yet. Paste an mcpServers configuration below and save.")))
+                        .children(mcp_rows.into_iter().map(|(n, s)| div().flex().items_center().gap(px(8.)).text_size(px(12.5)).child(widgets::dot(if s == "ready" || s == "connected" { t.good } else if s.contains("error") || s == "failed" { t.bad } else { t.warn }, 8.)).child(n).child(div().text_color(t.text3).child(s))))
+                        .child(field!("Configuration (JSON)", self.boxed_field("mcp_config", window).min_h(px(110.)).font_family(super::theme::MONO)))
+                        .child(note("Each tool call asks you first, unless its server has \"trust\": true."))
+                        .into_any_element(),
+                ]
+            }
+            "projects" => {
+                let mut card = widgets::card(t).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "folder", "Projects", "Folders the model can work in")))
+                        .child(widgets::icon_button("add-project", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| me.pick_project(cx)))),
+                );
+                if self.projects.is_empty() {
+                    card = card.child(note("No projects yet. Add a folder here, drop one on the window, or use the folder button in the sidebar."));
+                }
+                for (i, p) in self.projects.clone().into_iter().enumerate() {
+                    let stats = commands::get_project(self.s(), p.id.clone()).unwrap_or_default();
+                    let indexing = stats["indexing"].as_bool().unwrap_or(false);
+                    let line = format!(
+                        "{} · {} files, {} chunks{}",
+                        p.folder,
+                        stats["stats"]["files"].as_i64().unwrap_or(0),
+                        stats["stats"]["chunks"].as_i64().unwrap_or(0),
+                        if indexing { " · indexing…" } else { "" }
+                    );
+                    let (pid1, pid2, folder) = (p.id.clone(), p.id.clone(), p.folder.clone());
+                    let editor = self.project_edits.iter().find(|(id, _)| *id == p.id).map(|(_, e)| e.render(("proj-ins", i), t, window).min_h(px(48.)).p(px(12.)).rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2));
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(t.line)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(11.5)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(line)))
+                                    .child(widgets::icon_button(("proj-open", i), "folder", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Open the folder".into()], t.dark)).on_click(move |_, _, _| {
+                                        let _ = commands::open_path(folder.clone());
+                                    }))
+                                    .child(widgets::icon_button(("proj-reindex", i), "refresh", "", Kind::Ghost, !indexing, t).tooltip(widgets::tip(vec!["Index again".into(), "After big changes made outside Lumen".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                                        commands::reindex_project(me.app.clone(), pid1.clone());
+                                        me.toast("Indexing the project again…", false);
+                                        cx.notify();
+                                    })))
+                                    .child(widgets::icon_button(("proj-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove the project".into(), "Its chats stay; the folder is not touched".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                                        if let Err(e) = commands::delete_project(State(&me.st), pid2.clone()) {
+                                            me.toast(e, true);
+                                        }
+                                        me.refresh_lists();
+                                        me.reload_settings_fields(cx);
+                                        cx.notify();
+                                    }))),
+                            )
+                            .children(editor),
+                    );
+                }
+                vec![
+                    widgets::card(t)
+                        .child(widgets::section_title(t, "search", "Finding files", "How the model looks through a project"))
+                        .child(switch!("semantic", semantic_search, "Semantic search", "Embeddings on the CPU help the model find relevant files (a small extra model)"))
+                        .into_any_element(),
+                    card.into_any_element(),
+                ]
+            }
+            "api" => vec![widgets::card(t)
+                .child(widgets::section_title(t, "plug", "Local API", "An OpenAI-compatible endpoint for other programs"))
+                .child(switch!("api-on", api_enabled, "Enable the local API", self.api_line.clone()))
+                .child(switch!("api-lan", api_lan, "Allow other devices on the network", "Needs an API key; off: only this computer"))
+                .child(div().flex().gap(px(12.)).child(div().w(px(140.)).child(field!("Port", self.boxed_field("api_port", window)))).child(div().flex_1().min_w(px(0.)).child(field!("API key", self.boxed_field("api_key", window)))))
+                .child(note("Port and key apply with Save changes."))
+                .into_any_element()],
+            "system" => vec![
+                widgets::card(t)
+                    .child(widgets::section_title(t, "folder", "Data", "Chats, models, the engine and settings live next to the program"))
+                    .child(div().px(px(12.)).py(px(9.)).rounded(px(9.)).bg(t.surface2).text_size(px(12.5)).text_color(t.text2).font_family(super::theme::MONO).child(self.st.paths.root.display().to_string()))
+                    .child(div().flex().child(widgets::icon_button("open-data", "folder", "Open data folder", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, _| {
+                        let _ = commands::open_path(me.st.paths.root.to_string_lossy().into_owned());
+                    }))))
+                    .into_any_element(),
+                widgets::card(t)
+                    .child(widgets::section_title(t, "refresh", "Updates", "New Lumen and llama.cpp releases"))
+                    .child(switch!("updates", check_updates, "Check for updates", "Looks on GitHub every 6 hours; nothing installs without asking (About)"))
+                    .into_any_element(),
+            ],
+            _ => vec![
+                widgets::card(t)
+                    .child(widgets::section_title(t, "chat", "Replies", "How the model writes"))
+                    .child(field!("Reply language", choice!("reply-lang", reply_lang, vec![("auto", "Same as my message".to_string()), ("en", "English".into()), ("ro", "Romanian".into())], s.reply_lang)))
+                    .child(field!("Temperature (creativity)", choice!("temp", temperature, vec![("0.2", "Precise 0.2".to_string()), ("0.5", "Balanced 0.5".into()), ("0.7", "Default 0.7".into()), ("1", "Creative 1.0".into())], fmt_f(s.temperature))))
+                    .child(field!("Top-p", choice!("top-p", top_p, vec![("0.8", "0.8".to_string()), ("0.9", "0.9".into()), ("0.95", "0.95".into()), ("1", "1.0".into())], fmt_f(s.top_p))))
+                    .child(switch!("thinking", thinking, "Think by default", "New messages start with Think on (slower, better for hard questions)"))
+                    .into_any_element(),
+                widgets::card(t)
+                    .child(widgets::section_title(t, "compress", "Long chats", "Keeps a long chat inside the context window"))
+                    .child(field!("Compress older messages when the context is this full", choice!("compress", compress_at, vec![("0.6", "60%".to_string()), ("0.75", "75%".into()), ("0.85", "85%".into()), ("0.95", "95%".into())], fmt_f(s.compress_at))))
+                    .into_any_element(),
+                widgets::card(t)
+                    .child(widgets::section_title(t, "edit", "Custom instructions", "Added to every chat"))
+                    .child(self.boxed_field("custom_instructions", window).min_h(px(96.)))
+                    .child(note("Applies with Save changes."))
+                    .into_any_element(),
+            ],
+        };
 
-        let data = widgets::card(t)
-            .child(widgets::section_title(t, "folder", "Data", "Chats, models, the engine and settings live next to the program"))
-            .child(div().text_size(px(12.5)).text_color(t.text2).child(self.st.paths.root.display().to_string()))
-            .child(switch!("updates", check_updates, "Check for updates", "Looks for new Lumen and llama.cpp releases on GitHub every 6 hours"))
-            .child(div().flex().gap(px(8.)).child(widgets::button("open-data", "Open data folder", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, _| {
-                let _ = commands::open_path(me.st.paths.root.to_string_lossy().into_owned());
-            }))));
+        let tabs = div().flex().flex_wrap().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(t.surface2).border_1().border_color(t.line).children(TABS.iter().map(|&(key, ic, name)| {
+            let on = key == tab;
+            let hover = t.surface3;
+            div()
+                .id(SharedString::from(format!("stab-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(px(9.))
+                .text_size(px(13.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(t.surface).text_color(t.text).font_weight(FontWeight::MEDIUM))
+                .when(!on, move |d| d.text_color(t.text2).hover(move |st| st.bg(hover)))
+                .child(widgets::icon(ic, 15., if on { t.accent } else { t.text3 }))
+                .child(name)
+                .on_click(cx.listener(move |me, _, _, cx| {
+                    me.settings_tab = key;
+                    me.page_scroll = ScrollHandle::new();
+                    cx.notify();
+                }))
+        }));
 
         let dirty = self.settings_dirty;
         div().id("settings-page").size_full().overflow_y_scroll().flex().flex_col().items_center().track_scroll(&self.page_scroll).child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(18.))
+                .gap(px(16.))
                 .w_full()
                 .p(px(28.))
                 .max_w(px(900.))
@@ -302,17 +389,13 @@ impl Lumen {
                     div()
                         .flex()
                         .items_end()
-                        .child(div().flex_1().child(widgets::page_header(t, "Settings", "Settings", "Switches apply at once; text fields with Save.")))
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w(px(0.)).child(widgets::page_header(t, "Settings", "Settings", "Switches and choices apply at once; text fields with Save changes.")))
+                        .when(dirty, |d| d.child(widgets::chip(t, "Unsaved changes", t.warn)))
                         .child(widgets::button("save-settings", "Save changes", Kind::Primary, dirty, t).on_click(cx.listener(|me, _, _, cx| me.save_fields(cx)))),
                 )
-                .child(chat)
-                .child(engine)
-                .child(web)
-                .child(assistants)
-                .child(api)
-                .child(mcp)
-                .child(projects)
-                .child(data),
+                .child(tabs)
+                .children(body),
         )
     }
 

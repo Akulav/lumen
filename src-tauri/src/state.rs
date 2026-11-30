@@ -107,7 +107,9 @@ pub struct Settings {
     /// fraction of the context window that triggers compression
     pub compress_at: f32,
     pub semantic_search: bool,
-    pub autoload_model: bool,
+    /// Load the last model when Lumen starts. Off by default: the model loads with the first message (or from
+    /// Models). Replaces `autoload_model` (on by default before 0.21), so older settings files start with it off.
+    pub load_model_at_start: bool,
     /// Unload the chat model after this many idle minutes to free VRAM (0 = never).
     /// The UI reloads it automatically on the next message.
     pub idle_unload_min: u32,
@@ -184,7 +186,7 @@ impl Default for Settings {
             thinking: true,
             compress_at: 0.72,
             semantic_search: true,
-            autoload_model: true,
+            load_model_at_start: false,
             idle_unload_min: 30,
             check_updates: true,
             search_provider: "duckduckgo".into(),
@@ -452,6 +454,16 @@ pub fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model isn't loaded at start unless asked: also not for a settings file from before 0.21, whose
+    /// `autoload_model` was on by default.
+    #[test]
+    fn model_does_not_load_at_start() {
+        assert!(!Settings::default().load_model_at_start);
+        let old: Settings = serde_json::from_str(r#"{"autoload_model": true, "last_model": "a.gguf"}"#).unwrap();
+        assert!(!old.load_model_at_start);
+        assert_eq!(old.last_model.as_deref(), Some("a.gguf"));
+    }
 
     /// Log lines reach LumenData/logs/lumen.log, not just the in-memory ring.
     #[test]

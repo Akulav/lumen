@@ -119,10 +119,10 @@ scripts/installer-images.ps1 setup wizard pictures
 src-tauri/assets/            icons/*.svg (UI line icons), fonts/ (Inter, Linux/macOS), logo.png – embedded in the exe
 src-tauri/installer/         lumen.iss, Romanian.isl, wizard-*.bmp (Windows setup); Info.plist (macOS app)
 src-tauri/src/
-  main.rs       start-up (runtime, hardware, autoload), the window, shutdown of child processes
+  main.rs       start-up (runtime, hardware, the optional model load), the window, shutdown of child processes
   host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
   gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs,
-                settings_page.rs (+ About), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
+                settings_page.rs (tabs: TABS; + About), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
                 icons), theme.rs (AutoNode tokens), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server

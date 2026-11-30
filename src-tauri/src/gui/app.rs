@@ -119,6 +119,8 @@ pub struct Lumen {
     pub mcp: Value,
     pub api_line: String,
     pub settings_dirty: bool,
+    /// Settings' open tab (settings_page.rs TABS)
+    pub settings_tab: &'static str,
 
     pub updates: UpdateInfo,
     pub version: String,
@@ -200,6 +202,7 @@ impl Lumen {
             mcp: commands::mcp_status(State(&st)),
             api_line: commands::api_status(State(&st)),
             settings_dirty: false,
+            settings_tab: "chat",
             updates: st.updates.read().clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             toasts: Vec::new(),

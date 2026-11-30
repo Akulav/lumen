@@ -7,6 +7,16 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-11-30
+
+### Changed
+- **Settings in tabs**: Chat, Engine, Assistants, Web & tools, Projects, Local API and System, each with its own
+  cards, so one area fits on screen instead of one long page. Every choice has its label above it, choice rows are as
+  wide as their choices, empty lists say what to do, and unsaved text fields show "Unsaved changes" next to Save.
+- **The model no longer loads when Lumen starts.** It loads with your first message (or from Models), so opening
+  Lumen doesn't take up graphics memory. Settings → Engine → "Load the last model when Lumen starts" turns the old
+  behaviour back on; it starts off for everyone, also after updating.
+
 ## [0.20.2] - 2026-11-30
 
 ### Fixed

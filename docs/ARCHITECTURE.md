@@ -37,7 +37,7 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 
 | Module | Role |
 | :-- | :-- |
-| `main.rs` | start-up (runtime download, hardware detection, autoload), the window, shutdown of child processes |
+| `main.rs` | start-up (runtime download, hardware detection, the optional model load at start), the window, shutdown of child processes |
 | `host.rs` | what the backend used from Tauri, without it: `AppHandle` (shared state + event channel), `Emitter`, `State`, the tokio runtime |
 | `gui/` | the window: `app.rs` (state, events, sidebar, keyboard, toasts), `chat_view.rs`, `models_page.rs`, `settings_page.rs` (+ About), `markdown.rs` (Markdown + LaTeX→Unicode), `widgets.rs` (editor with caret, buttons, icons), `theme.rs`, `fit.rs` (does a model fit this PC), `speech.rs` (read aloud), `single_instance.rs` |
 | `commands.rs` | what the window asks of the backend (thin wrappers) |

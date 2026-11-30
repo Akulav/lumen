@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Lumen entry point (made by Akulav): the shared state, background start-up (runtime download, hardware
-//! detection, last-model autoload), the GPUI window (gui/) and guaranteed shutdown of the llama-server children.
+//! detection, the optional last-model load at start), the GPUI window (gui/) and guaranteed shutdown of the llama-server children.
 
 mod api;
 mod audit;
@@ -90,7 +90,7 @@ fn main() {
         }
         let (autoload, last, backend) = {
             let s = st.settings.read();
-            (s.autoload_model, s.last_model.clone(), s.backend.clone())
+            (s.load_model_at_start, s.last_model.clone(), s.backend.clone())
         };
         // (offline, or the runtime can't say: recommend from the RAM alone rather than wait forever)
         let listed = match runtime::ensure(&h2, &backend, false).await {
