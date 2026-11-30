@@ -7,6 +7,14 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-11-30
+
+### Fixed
+- The end of a chat could not be scrolled into view: replies with long wrapped paragraphs or bullet lists were measured
+  shorter than they are, so their last lines (and whatever came after) stayed hidden under the message box. The
+  reading column now has an exact width, so text is measured as it is drawn. Code blocks wrap instead of scrolling
+  sideways.
+
 ## [0.21.1] - 2026-11-30
 
 ### Fixed

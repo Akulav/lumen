@@ -70,7 +70,9 @@ impl Lumen {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex_1().min_h(px(0.)).child(body))
+            // (a flex column, so the thread gets this area's real height: a 100% height inside a plain flex
+            // item resolved to "auto", the thread grew to its whole content and its end hid under the composer)
+            .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().child(body))
             .when_some(self.notice.clone().filter(|_| self.live.is_some()), |d, n| {
                 d.child(div().flex().justify_center().child(widgets::chip(t, n, t.warn).mb(px(6.))))
             })
@@ -402,9 +404,12 @@ impl Lumen {
             items.push(self.render_live(&Live::default()).into_any_element());
         }
         let scroll = self.chat_scroll.clone();
+        let col_w = reading_width(window);
         div()
             .id("thread")
-            .size_full()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.chat_scroll)
             .on_scroll_wheel(cx.listener(move |me, _, _, _| {
@@ -412,7 +417,9 @@ impl Lumen {
                 let max = scroll.max_offset().height;
                 me.stick_bottom = -scroll.offset().y >= max - px(40.);
             }))
-            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w_full().max_w(px(READ_WIDTH)).flex().flex_col().gap(px(18.)).children(items)))
+            // an exact width, not w_full + max_w: with max_w Taffy measured the text against the wider thread first
+            // and kept that shorter height, so the end of long chats could not be scrolled into view
+            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w(px(col_w)).flex_none().flex().flex_col().gap(px(18.)).children(items)))
     }
 
     fn render_user(&mut self, m: &Message, last: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -458,7 +465,7 @@ impl Lumen {
                     )
                     .into_any_element(),
                 None => div()
-                    .max_w(px(READ_WIDTH * 0.8))
+                    .max_w(px(reading_width(window) * 0.8))
                     .px(px(16.))
                     .py(px(10.))
                     .rounded(px(16.))
@@ -520,6 +527,7 @@ impl Lumen {
         let speaking = self.speaking.as_deref() == Some(m.id.as_str());
         let id = m.id.clone();
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -603,7 +611,7 @@ impl Lumen {
                         cx.notify();
                     })),
             )
-            .when(open, |d| d.child(div().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text2).child(text.trim().to_string())))
+            .when(open, |d| d.child(div().w_full().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text2).child(text.trim().to_string())))
     }
 
     fn render_tools(&mut self, steps: &[Message], cx: &mut Context<Self>) -> impl IntoElement {
@@ -707,6 +715,7 @@ impl Lumen {
         let blocks = Arc::new(super::markdown::parse(&l.content));
         let waiting = l.content.is_empty() && l.reasoning.is_empty() && l.tool.is_none();
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -735,7 +744,7 @@ impl Lumen {
                         .flex_col()
                         .gap(px(4.))
                         .child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.glow).child(icon("brain", 14., t.glow)).child("Thinking…"))
-                        .child(div().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text3).child(tail)),
+                        .child(div().w_full().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text3).child(tail)),
                 )
             })
             .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live")))
@@ -891,6 +900,11 @@ impl Lumen {
     }
 }
 
+/// The reading column's width: the room next to the sidebar (272) minus the thread's padding, at most READ_WIDTH.
+pub fn reading_width(window: &Window) -> f32 {
+    (window.viewport_size().width / px(1.) - 272. - 48.).clamp(240., READ_WIDTH)
+}
+
 fn short(name: &str) -> String {
     let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
     if n.chars().count() > 32 {
@@ -951,7 +965,9 @@ fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement 
         hl.push((r.clone(), style));
     }
     let styled = StyledText::new(inl.text.clone()).with_highlights(hl);
-    let body = div().text_size(px(size)).line_height(px(size * 1.6));
+    // (w_full: without a definite width GPUI measures the text as one unwrapped line while laying out the
+    // column, then paints it wrapped, so the thread came out shorter than its text and the end was unreachable)
+    let body = div().w_full().min_w(px(0.)).text_size(px(size)).line_height(px(size * 1.6));
     if inl.links.is_empty() {
         return body.child(styled).into_any_element();
     }
@@ -967,7 +983,7 @@ fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement 
 
 /// A reply's markdown as elements.
 pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement {
-    let mut col = div().flex().flex_col().gap(px(10.)).text_color(t.text);
+    let mut col = div().w_full().flex().flex_col().gap(px(10.)).text_color(t.text);
     for (i, b) in blocks.iter().enumerate() {
         let id = SharedString::from(format!("md-{key}-{i}"));
         col = col.child(match b {
@@ -981,13 +997,18 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                 div().pt(px(if *level <= 2 { 6. } else { 2. })).font_weight(FontWeight::BOLD).child(inline_el(inl, t, id, size)).into_any_element()
             }
             Block::Para(inl) => inline_el(inl, t, id, 14.5),
-            Block::Item(indent, marker, inl) => div()
-                .flex()
-                .gap(px(8.))
-                .pl(px(6. + *indent as f32 * 18.))
-                .child(div().flex_none().min_w(px(14.)).text_size(px(14.5)).line_height(px(23.)).text_color(t.text3).child(marker.clone()))
-                .child(div().flex_1().min_w(px(0.)).child(inline_el(inl, t, id, 14.5)))
-                .into_any_element(),
+            // (block layout with the marker placed absolutely: wrapped text in a flex row was measured as
+            // one line, so every wrapped bullet made the thread too short and hid the end of the chat)
+            Block::Item(indent, marker, inl) => {
+                let left = 6. + *indent as f32 * 18.;
+                div()
+                    .relative()
+                    .w_full()
+                    .pl(px(left + 22.))
+                    .child(div().absolute().top_0().left(px(left)).text_size(px(14.5)).line_height(px(23.)).text_color(t.text3).child(marker.clone()))
+                    .child(inline_el(inl, t, id, 14.5))
+                    .into_any_element()
+            }
             Block::Quote(inl) => div().pl(px(12.)).border_l_2().border_color(t.line2).text_color(t.text2).child(inline_el(inl, t, id, 14.)).into_any_element(),
             Block::Rule => div().h(px(1.)).bg(t.line2).my(px(4.)).into_any_element(),
             Block::Math(m) => div().flex().justify_center().py(px(6.)).px(px(12.)).rounded(px(10.)).bg(t.surface).text_size(px(16.)).text_color(t.text).italic().child(m.clone()).into_any_element(),
@@ -1027,15 +1048,19 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
                             ),
                     )
-                    .child(div().id(SharedString::from(format!("code-{key}-{i}"))).overflow_x_scroll().p(px(12.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(text.clone()))
+                    // (wrapped, not scrolled sideways: inside a horizontal scroller the text was measured as one
+                    // long line but painted wrapped, so the thread's height came out short)
+                    .child(div().id(SharedString::from(format!("code-{key}-{i}"))).w_full().min_w(px(0.)).p(px(12.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(text.clone()))
                     .into_any_element()
             }
             Block::Table(rows) => {
                 let mut table = div().flex().flex_col().rounded(px(10.)).border_1().border_color(t.line).overflow_hidden();
                 for (r, row) in rows.iter().enumerate() {
                     let mut line = div().flex().when(r == 0, |d| d.bg(t.surface2).font_weight(FontWeight::SEMIBOLD)).when(r > 0, |d| d.border_t_1().border_color(t.line));
+                    // (a definite width per cell, so wrapped cell text is measured at its real width)
+                    let share = gpui::relative(1.0 / row.len().max(1) as f32);
                     for (c, cell) in row.iter().enumerate() {
-                        line = line.child(div().flex_1().min_w(px(0.)).px(px(10.)).py(px(6.)).child(inline_el(cell, t, SharedString::from(format!("md-{key}-{i}-{r}-{c}")), 13.5)));
+                        line = line.child(div().flex_none().w(share).min_w(px(0.)).px(px(10.)).py(px(6.)).child(inline_el(cell, t, SharedString::from(format!("md-{key}-{i}-{r}-{c}")), 13.5)));
                     }
                     table = table.child(line);
                 }
