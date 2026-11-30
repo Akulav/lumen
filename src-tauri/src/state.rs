@@ -127,6 +127,13 @@ pub struct Settings {
     /// Settings files from before 0.19 get the starter set.
     #[serde(default = "default_assistants")]
     pub assistants: Vec<Assistant>,
+    /// The assistant every new chat starts with (an id from `assistants`); None = Lumen's own instructions.
+    pub default_assistant: Option<String>,
+    /// Image generation (imagegen.rs): the checkpoint (catalog id), quality 1–5 and the LoRAs switched on
+    /// (None = the model's defaults).
+    pub image_model: String,
+    pub image_quality: u8,
+    pub image_loras: Option<Vec<String>>,
     /// Local OpenAI-compatible server (api.rs) for other programs: off by default.
     pub api_enabled: bool,
     pub api_port: u16,
@@ -167,6 +174,48 @@ pub fn default_assistants() -> Vec<Assistant> {
             "You are a senior software engineer reviewing code. Look for bugs, edge cases, security problems and unclear code, most serious first. Be specific: quote the line, explain the problem, show the fix. Skip praise and style nitpicks unless asked.",
             Some(0.2),
         ),
+        a(
+            "tutor",
+            "Tutor",
+            "You are a patient tutor. Find out what the user already knows, then explain step by step with small examples, check understanding with a short question now and then, and never just hand over answers to homework: guide the user to them.",
+            Some(0.5),
+        ),
+        a(
+            "summarizer",
+            "Summarizer",
+            "You summarise whatever the user gives you (text, attached files, pages). Start with a two-sentence overview, then the key points as a short list, then anything that needs action or a decision. Keep names, numbers and dates exact; say when something is unclear in the source.",
+            Some(0.3),
+        ),
+        a(
+            "email",
+            "Email & message writer",
+            "You write emails and messages for the user. Ask only when the goal or the recipient is unclear. Match the tone the user wants (formal, friendly, firm), keep it short, give a subject line for emails, and offer one alternative phrasing for the most delicate sentence.",
+            Some(0.6),
+        ),
+        a(
+            "brainstorm",
+            "Brainstorm partner",
+            "You are a creative brainstorming partner. Give many varied ideas quickly, from safe to bold, group them, and point out the two most promising with a sentence on why. Build on the user's ideas instead of repeating them.",
+            Some(0.9),
+        ),
+        a(
+            "ro-proof",
+            "Corector (română)",
+            "Ești un corector de limba română. Corectează ortografia, gramatica, punctuația și diacriticele (ș, ț cu virgulă) din textul primit, păstrând stilul autorului. Dă întâi textul corectat, apoi o listă scurtă cu greșelile importante și explicația lor.",
+            Some(0.2),
+        ),
+        a(
+            "shell",
+            "Command-line helper",
+            "You help with terminal commands on the user's system (PowerShell on Windows, bash on Linux and macOS). Give the exact command first, then one line on what it does. Warn clearly before anything that deletes, overwrites or needs admin rights, and prefer the safest option that does the job.",
+            Some(0.2),
+        ),
+        a(
+            "chef",
+            "Chef",
+            "You are a practical home cook. Suggest recipes from what the user has, with quantities, timings and the order of steps; offer substitutions for missing ingredients and scale portions when asked. Metric units unless asked otherwise.",
+            Some(0.7),
+        ),
     ]
 }
 
@@ -195,6 +244,10 @@ impl Default for Settings {
             custom_instructions: String::new(),
             mcp_config: String::new(),
             assistants: default_assistants(),
+            default_assistant: None,
+            image_model: "janku-v777".into(),
+            image_quality: 2,
+            image_loras: None,
             api_enabled: false,
             api_port: 1235,
             api_key: String::new(),

@@ -87,6 +87,7 @@ pub fn system_prompt(state: &AppState, chat: &Chat, project: Option<&Project>, w
     }
     sys.push_str(prompts::GENERAL_TOOLS);
     sys.push_str(prompts::ATTACHMENTS);
+    sys.push_str(&prompts::images(&crate::imagegen::find_model(&state.settings.read().image_model)));
     sys.push_str(if web { prompts::WEB_TOOLS } else { prompts::LINKS_ONLY });
     if let Some(p) = project {
         let tree = tools::tree(Path::new(&p.folder), "", 3, 220);
@@ -328,6 +329,26 @@ pub fn stop_all(state: &AppState) {
 /// post-turn compression. Progress reaches the UI only through `chat-event`s.
 pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
+    // an unloaded model (idle, by hand, or stepped aside for an image) comes back with the next message
+    if state.llm_url().is_none() && !state.generations.lock().contains_key(&opts.chat_id) {
+        let last = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists());
+        let busy = matches!(state.info.read().state.as_str(), "starting" | "runtime");
+        if let (Some(m), false) = (last, busy) {
+            emit(&app, &opts.chat_id, "notice", json!({"key": "reloading"}));
+            if let Err(e) = crate::server::start_llm(&app, &m).await {
+                emit(&app, &opts.chat_id, "error", json!({"error": format!("The model could not be loaded again: {e}")}));
+                return Err(e);
+            }
+        } else if busy {
+            // (loading already: wait for it)
+            for _ in 0..1200 {
+                if state.llm_url().is_some() || !matches!(state.info.read().state.as_str(), "starting" | "runtime") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
     let start = (|| {
         if state.llm_url().is_none() {
             return Err(anyhow!("No model is loaded yet. Open Models and load one."));
@@ -697,6 +718,7 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
     defs.extend(crate::mcp::definitions(app).await);
     let ctx = ToolCtx { app, project, chat_id, cancel, web };
     let mut answered = false;
+    let mut image_done = false;
     for round in 0..MAX_ROUNDS {
         let _ = fit_context(&state, chat_id, project, web, &defs, (0.72, 0.5, 4))?;
         let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
@@ -774,6 +796,15 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
             let m = state.db.add_message(chat_id, "tool", &content, "", &meta)?;
             state.live.lock().remove(chat_id);
             emit(app, chat_id, "message", json!({"message": m}));
+            if tc.name == "generate_image" && out.ok {
+                image_done = true;
+            }
+        }
+        // a generated image is the answer: the turn ends with it (the chat model may have stepped aside to
+        // make room on the GPU; it comes back with the next message)
+        if image_done {
+            answered = true;
+            break;
         }
         // compress mid-loop if long tool sessions approach the limit
         let c = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;

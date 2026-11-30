@@ -25,7 +25,7 @@ impl ServerProc {
     }
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
@@ -67,7 +67,7 @@ pub fn prompt_cache_mib(available_mib: Option<u64>) -> u64 {
 }
 
 /// Spawns llama-server without a console window, tied to the app's job object, with piped output.
-fn spawn_server(state: &AppState, exe: &Path, args: &[String]) -> Result<(Child, u32)> {
+pub(crate) fn spawn_server(state: &AppState, exe: &Path, args: &[String]) -> Result<(Child, u32)> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -93,7 +93,7 @@ fn spawn_server(state: &AppState, exe: &Path, args: &[String]) -> Result<(Child,
     Ok((child, pid))
 }
 
-fn spawn_logger(child: &mut Child, logs: Arc<Mutex<Vec<String>>>, tag: &'static str, progress: Option<AppHandle>) {
+pub(crate) fn spawn_logger(child: &mut Child, logs: Arc<Mutex<Vec<String>>>, tag: &'static str, progress: Option<AppHandle>) {
     let push = move |logs: &Mutex<Vec<String>>, line: String| push_log(logs, format!("[{tag}] {line}"));
     if let Some(out) = child.stdout.take() {
         let logs = logs.clone();

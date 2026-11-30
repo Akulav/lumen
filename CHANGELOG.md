@@ -7,6 +7,28 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-30
+
+### Added
+- **Image generation.** Ask for a picture in any chat ("draw…", "generate an image of…"). The chat model plans the
+  picture and writes the prompt in the style the image model expects, then Lumen makes it, with a live progress card
+  (download on first use, loading, each sampling step, upscaling). Everything happens behind the scenes: the image
+  engine (stable-diffusion.cpp, SHA-256 checked) and the model download by themselves, and when the chat model and the
+  image model don't fit in VRAM together the chat model steps aside and loads again with your next message.
+- **Settings → Images**: pick the image model (JANKU v7.77, NoobAI-XL 1.1, Illustrious XL 2.0 for anime;
+  CyberRealistic Pony 18 and RealVisXL 5 for photos; all uncensored SDXL models except RealVisXL), switch its
+  recommended LoRAs on or off (detail, micro details, a fast 8-step mode), and set the quality with a slider from Fast
+  to Ultra (2× upscale). Images show full width in the chat; click to open them full size.
+- Sexual or nude images involving minors are always refused, whatever is asked; images that mention children get
+  nudity pushed out by the negative prompt.
+- **Default assistant**: "Make default" on an assistant (Settings → Assistants) starts every new chat with it.
+- **More built-in assistants**: Tutor, Summarizer, Email & message writer, Brainstorm partner, Corector (română),
+  Command-line helper and Chef. "Add built-in assistants" brings them into an existing list.
+
+### Fixed
+- A chat whose model had been unloaded (idle, by hand) refused the next message with "No model is loaded yet"; the
+  last model now loads again by itself.
+
 ## [0.21.2] - 2026-11-30
 
 ### Fixed

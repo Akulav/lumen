@@ -385,10 +385,12 @@ impl Lumen {
             match m.role.as_str() {
                 "user" => items.push(self.render_user(m, Some(i) == last_user && !busy, window, cx).into_any_element()),
                 "assistant" => items.push(self.render_assistant(m, Some(i) == last_assistant && !busy, cx).into_any_element()),
+                // a generated image stands on its own, full size
+                "tool" if is_image_msg(m) => items.push(self.render_image(m, cx).into_any_element()),
                 "tool" => {
                     // consecutive tool steps form one group
                     let start = i;
-                    while i + 1 < messages.len() && messages[i + 1].role == "tool" {
+                    while i + 1 < messages.len() && messages[i + 1].role == "tool" && !is_image_msg(&messages[i + 1]) {
                         i += 1;
                     }
                     items.push(self.render_tools(&messages[start..=i], cx).into_any_element());
@@ -719,7 +721,36 @@ impl Lumen {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .when_some(l.tool.clone(), |d, tool| {
+            // an image being made: a card with the stage and a progress bar
+            .when_some(l.tool.clone().filter(|t| t["name"] == "generate_image"), |d, tool| {
+                let label = tool["image_label"].as_str().unwrap_or("Preparing the image…").to_string();
+                let frac = tool["image_frac"].as_f64();
+                let prompt: String = match &tool["arguments"] {
+                    Value::String(s) => serde_json::from_str::<Value>(s).ok().and_then(|v| v["prompt"].as_str().map(str::to_string)).unwrap_or_default(),
+                    v => v["prompt"].as_str().unwrap_or("").to_string(),
+                };
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .p(px(14.))
+                        .rounded(px(14.))
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(icon("image", 16., t.accent)).child("Generating an image").child(div().flex_1()).when_some(frac, |d, f| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("{:.0}%", f * 100.)))))
+                        .child(match frac {
+                            Some(f) => widgets::bar(t, f as f32, t.accent).into_any_element(),
+                            // (downloading / loading: an indeterminate pulse)
+                            None => widgets::bar(t, 0.04, t.glow).into_any_element(),
+                        })
+                        .child(div().text_size(px(12.5)).text_color(t.text2).child(label))
+                        .when(!prompt.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(prompt.chars().take(300).collect::<String>()))),
+                )
+            })
+            .when_some(l.tool.clone().filter(|t| t["name"] != "generate_image"), |d, tool| {
                 d.child(
                     div()
                         .flex()
@@ -903,6 +934,87 @@ impl Lumen {
 /// The reading column's width: the room next to the sidebar (272) minus the thread's padding, at most READ_WIDTH.
 pub fn reading_width(window: &Window) -> f32 {
     (window.viewport_size().width / px(1.) - 272. - 48.).clamp(240., READ_WIDTH)
+}
+
+fn is_image_msg(m: &Message) -> bool {
+    m.role == "tool" && m.meta["display"]["kind"] == "image"
+}
+
+impl Lumen {
+    /// A generated image: the picture at reading width, what made it, and actions.
+    fn render_image(&mut self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let d = m.meta["display"].clone();
+        let file = d["file"].as_str().unwrap_or("").to_string();
+        let path = self.st.paths.attachments.join(&file);
+        let (w, h) = (d["width"].as_f64().unwrap_or(1024.), d["height"].as_f64().unwrap_or(1024.));
+        let prompt = d["prompt"].as_str().unwrap_or("").to_string();
+        let info = format!(
+            "{} · {}×{} · seed {}{}",
+            d["model"].as_str().unwrap_or("image"),
+            w as u32,
+            h as u32,
+            d["seed"],
+            d["elapsed_ms"].as_f64().filter(|x| *x > 0.).map(|ms| format!(" · {:.0}s", ms / 1000.)).unwrap_or_default()
+        );
+        let open = self.show_reasoning.contains(&m.id);
+        let key = m.id.clone();
+        // shown at most 640 px high, keeping its shape
+        let shown_h = h.min(640.);
+        let shown_w = w * shown_h / h;
+        let p2 = path.clone();
+        let copy = prompt.clone();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("img-{}", m.id)))
+                    .w(px(shown_w as f32))
+                    .h(px(shown_h as f32))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .tooltip(widgets::tip(vec!["Open full size".into()], t.dark))
+                    .on_click(move |_, _, _| {
+                        let _ = open::that_detached(&p2);
+                    })
+                    .child(gpui::img(path.clone()).size_full()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(small_action("img-copy", &m.id, "copy", "Copy the prompt", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+                    .child(small_action("img-folder", &m.id, "folder", "Show in its folder", t).on_click({
+                        let dir = self.st.paths.attachments.to_string_lossy().into_owned();
+                        move |_, _, _| {
+                            let _ = commands::open_path(dir.clone());
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("img-info-{}", m.id)))
+                            .ml(px(8.))
+                            .text_size(px(11.5))
+                            .text_color(t.text3)
+                            .cursor_pointer()
+                            .child(format!("{info} · {}", if open { "hide prompt ▾" } else { "prompt ▸" }))
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                if !me.show_reasoning.remove(&key) {
+                                    me.show_reasoning.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(open, |d| d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).text_size(px(12.5)).text_color(t.text2).child(prompt)))
+    }
 }
 
 fn short(name: &str) -> String {

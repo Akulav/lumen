@@ -10,10 +10,11 @@ use crate::host::State;
 use crate::state::Assistant;
 
 /// Settings' tabs: (key, icon, name). `Lumen::settings_tab` holds the open one.
-pub const TABS: [(&str, &str, &str); 7] = [
+pub const TABS: [(&str, &str, &str); 8] = [
     ("chat", "chat", "Chat"),
     ("engine", "server", "Engine"),
     ("assistants", "user", "Assistants"),
+    ("images", "image", "Images"),
     ("tools", "globe", "Web & tools"),
     ("projects", "folder", "Projects"),
     ("api", "plug", "Local API"),
@@ -181,6 +182,19 @@ impl Lumen {
                         .items_center()
                         .gap(px(10.))
                         .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "user", "Assistants", "Standing instructions you pick per chat, from the chat's header")))
+                        .child(widgets::icon_button("starter-assistants", "sparkle", "Add built-in assistants", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Adds the built-in assistants missing from your list".into(), "Translator, Tutor, Summarizer, Email writer, Brainstorm partner, Chef…".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            let have: Vec<String> = me.settings.assistants.iter().map(|a| a.id.clone()).collect();
+                            let missing: Vec<Assistant> = crate::state::default_assistants().into_iter().filter(|a| !have.contains(&a.id)).collect();
+                            if missing.is_empty() {
+                                me.toast("All the built-in assistants are already in your list.", false);
+                                return;
+                            }
+                            let n = missing.len();
+                            me.settings.assistants.extend(missing);
+                            me.save_settings(cx);
+                            me.reload_settings_fields(cx);
+                            me.toast(format!("Added {n} assistants"), false);
+                        })))
                         .child(widgets::icon_button("add-assistant", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
                             let n = Editor::new(cx, "Name", false);
                             let i = Editor::new(cx, "Instructions: who it is and how it answers", true);
@@ -205,6 +219,17 @@ impl Lumen {
                             .border_1()
                             .border_color(t.line)
                             .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(8.)).child(name).child(body))
+                            .child({
+                                // the assistant new chats start with (saved assistants only: a new one needs Save first)
+                                let id = s.assistants.get(i).map(|a| a.id.clone());
+                                let is_default = id.is_some() && id == s.default_assistant;
+                                widgets::icon_button(("as-default", i), "check", if is_default { "Default" } else { "Make default" }, if is_default { Kind::Primary } else { Kind::Ghost }, id.is_some(), t)
+                                    .tooltip(widgets::tip(vec![if is_default { "New chats start with this assistant. Click to go back to Lumen's own." } else { "Start every new chat with this assistant" }.into()], t.dark))
+                                    .on_click(cx.listener(move |me, _, _, cx| {
+                                        me.settings.default_assistant = if is_default { None } else { id.clone() };
+                                        me.save_settings(cx);
+                                    }))
+                            })
                             .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
                                 if i < me.assistant_edits.len() {
                                     me.assistant_edits.remove(i);
@@ -215,6 +240,143 @@ impl Lumen {
                     );
                 }
                 vec![card.into_any_element()]
+            }
+            "images" => {
+                let have = crate::imagegen::installed(&self.st);
+                let has = |key: &str, id: &str| have[key].as_array().is_some_and(|a| a.iter().any(|x| x == id));
+                let current = crate::imagegen::find_model(&s.image_model);
+                let enabled: Vec<&str> = crate::imagegen::enabled_loras(&current, &s.image_loras).iter().map(|l| l.id).collect();
+                let busy = self.downloads.keys().any(|k| k.starts_with("img:") || k == "image-engine");
+                // the model list
+                let mut models = widgets::card(t).child(widgets::section_title(t, "image", "Image model", "Ask for a picture in any chat (\"draw…\", \"generate an image of…\"); the chat model writes the prompt"));
+                for (i, m) in crate::imagegen::catalog().into_iter().enumerate() {
+                    let selected = m.id == current.id;
+                    let downloaded = has("models", m.id);
+                    let id = m.id.to_string();
+                    models = models.child(
+                        div()
+                            .id(("img-model", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(if selected { t.brand_a } else { t.line })
+                            .when(selected, |d| d.bg(t.surface2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                if me.settings.image_model != id {
+                                    me.settings.image_model = id.clone();
+                                    me.settings.image_loras = None;
+                                    me.save_settings(cx);
+                                }
+                            }))
+                            .child(div().size(px(16.)).flex_none().rounded_full().border_2().border_color(if selected { t.brand_a } else { t.line2 }).when(selected, |d| d.child(div().m(px(3.)).size(px(6.)).rounded_full().bg(t.brand_a))))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(div().flex().items_center().gap(px(8.)).child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(m.name)).child(widgets::chip(t, m.tag, t.accent)).child(widgets::chip(t, if downloaded { "Downloaded".to_string() } else { format!("{:.1} GB, downloads on first use", m.size_gb) }, if downloaded { t.good } else { t.text3 })))
+                                    .child(div().text_size(px(12.)).text_color(t.text3).child(m.desc)),
+                            ),
+                    );
+                }
+                // LoRAs of the chosen model
+                let mut loras = widgets::card(t).child(widgets::section_title(t, "layers", format!("LoRAs for {}", current.name), "Small add-ons that change detail or speed; downloaded with the model"));
+                for (i, l) in current.loras.iter().enumerate() {
+                    let on = enabled.contains(&l.id);
+                    let lid = l.id.to_string();
+                    let defaults: Vec<String> = enabled.iter().map(|s| s.to_string()).collect();
+                    loras = loras.child(
+                        widgets::switch_row(("img-lora", i), format!("{} · {}{}", l.name, if l.size_mb >= 1000 { format!("{:.1} GB", l.size_mb as f32 / 1024.) } else { format!("{} MB", l.size_mb) }, if has("loras", l.id) { " · downloaded" } else { "" }), l.note, on, t).on_click(cx.listener(move |me, _, _, cx| {
+                            let mut list = me.settings.image_loras.clone().unwrap_or_else(|| defaults.clone());
+                            if let Some(p) = list.iter().position(|x| *x == lid) {
+                                list.remove(p);
+                            } else {
+                                list.push(lid.clone());
+                            }
+                            me.settings.image_loras = Some(list);
+                            me.save_settings(cx);
+                        })),
+                    );
+                }
+                // quality: a five-stop slider
+                let q = s.image_quality.clamp(1, 5);
+                let base = crate::imagegen::quality(q);
+                let (w, h) = crate::imagegen::dimensions("square", base.base);
+                let size_note = if base.hires > 0.0 { format!("{}×{} upscaled to {}×{}", w, h, (w as f32 * base.hires) as u32, (h as f32 * base.hires) as u32) } else { format!("{w}×{h} (portrait/landscape at about the same pixel count)") };
+                let slider = div().w_full().flex().children((1..=5u8).map(|stop| {
+                    let filled = stop <= q;
+                    div()
+                        .id(("img-q", stop as usize))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.settings.image_quality = stop;
+                            me.save_settings(cx);
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().h(px(4.)).bg(if filled { t.accent } else { t.line2 }))
+                                .child(div().absolute().left(px(0.)).size(px(if stop == q { 16. } else { 10. })).rounded_full().bg(if filled { t.accent } else { t.line2 }).border_2().border_color(t.surface)),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(if stop == q { t.text } else { t.text3 }).child(crate::imagegen::QUALITY_NAMES[stop as usize - 1]))
+                }));
+                vec![
+                    models.into_any_element(),
+                    loras.into_any_element(),
+                    widgets::card(t)
+                        .child(widgets::section_title(t, "sparkle", "Quality", format!("{} · {}", crate::imagegen::QUALITY_NAMES[q as usize - 1], size_note)))
+                        .child(slider)
+                        .child(note("Higher quality takes longer: Fast is a few seconds on a modern GPU, Ultra about four times Standard."))
+                        .into_any_element(),
+                    widgets::card(t)
+                        .child(widgets::section_title(t, "shield", "How it works", "Nothing to install or set up"))
+                        .child(note("The first picture downloads the image engine (stable-diffusion.cpp, ~30 MB) and the model (~7 GB). If the chat model and the image model don't fit in VRAM together, the chat model steps aside while the picture is made and loads again with your next message."))
+                        .child(note("Adult content between adults is allowed. Sexual or nude content involving minors is always refused."))
+                        .child(
+                            div().flex().gap(px(8.)).child(
+                                widgets::icon_button("img-dl", "download", if busy { "Downloading…" } else if has("models", current.id) { "Model downloaded" } else { "Download the model now" }, Kind::Secondary, !busy && !has("models", current.id), t).on_click(cx.listener(|me, _, _, cx| {
+                                    let app = me.app.clone();
+                                    let (m, l, backend) = {
+                                        let s = me.st.settings.read();
+                                        let m = crate::imagegen::find_model(&s.image_model);
+                                        let l = crate::imagegen::enabled_loras(&m, &s.image_loras);
+                                        (m, l, s.backend.clone())
+                                    };
+                                    let st = me.st.clone();
+                                    me.run(
+                                        cx,
+                                        async move {
+                                            let c = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                            crate::imagegen::ensure_runtime(&app, crate::imagegen::flavor(&backend), c.clone()).await.map_err(|e| e.to_string())?;
+                                            crate::imagegen::ensure_file(&app, m.repo, m.file, &crate::imagegen::checkpoint_path(&st, &m), m.name, c.clone()).await.map_err(|e| e.to_string())?;
+                                            for x in &l {
+                                                crate::imagegen::ensure_file(&app, x.repo, x.file, &crate::imagegen::lora_path(&st, x), x.name, c.clone()).await.map_err(|e| e.to_string())?;
+                                            }
+                                            Ok::<(), String>(())
+                                        },
+                                        |me, r, _| match r {
+                                            Ok(()) => me.toast("Image model ready", false),
+                                            Err(e) => me.toast(e, true),
+                                        },
+                                    );
+                                })),
+                            ),
+                        )
+                        .into_any_element(),
+                ]
             }
             "tools" => {
                 let mcp_rows: Vec<(String, String)> = self.mcp["servers"].as_array().or(self.mcp.as_array()).map(|a| a.iter().map(|s| (s["name"].as_str().unwrap_or("?").to_string(), s["state"].as_str().or(s["status"].as_str()).unwrap_or("").to_string())).collect()).unwrap_or_default();

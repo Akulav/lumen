@@ -413,6 +413,16 @@ impl Lumen {
     fn on_download(&mut self, p: Value) {
         let id = p["id"].as_str().unwrap_or_default().to_string();
         let label = p["label"].as_str().unwrap_or_default().to_string();
+        // the image engine / image model downloading for an image being made: shown in its progress card
+        if id.starts_with("img:") || id == "image-engine" {
+            if let Some(t) = self.live.as_mut().and_then(|l| l.tool.as_mut()).filter(|t| t["name"] == "generate_image") {
+                let (done, total) = (p["done"].as_f64().unwrap_or(0.0), p["total"].as_f64().unwrap_or(0.0));
+                if total > 0.0 {
+                    t["image_frac"] = serde_json::json!(done / total);
+                    t["image_label"] = serde_json::json!(format!("Downloading {label} · {} of {} (first time only)", widgets::fmt_bytes(done as u64), widgets::fmt_bytes(total as u64)));
+                }
+            }
+        }
         if p["finished"].as_bool() == Some(true) {
             self.downloads.remove(&id);
             self.refresh_models();
@@ -495,6 +505,12 @@ impl Lumen {
                 }
                 l.tool = Some(serde_json::json!({"name": name, "arguments": p["arguments"].clone()}));
             }
+            "image_progress" => {
+                let l = self.live.get_or_insert_with(Live::default);
+                let t = l.tool.get_or_insert_with(|| serde_json::json!({"name": "generate_image"}));
+                t["image_label"] = p["label"].clone();
+                t["image_frac"] = p["frac"].clone();
+            }
             "tool_progress" => {
                 if let Some(l) = self.live.as_mut() {
                     if let Some(t) = l.tool.as_mut() {
@@ -519,6 +535,7 @@ impl Lumen {
                 self.notice = Some(match p["key"].as_str().unwrap_or_default() {
                     "serverRestarting" => "The model server stopped; restarting it and trying again…".to_string(),
                     "answerNow" => "Out of tool rounds: asking the model for its answer now.".to_string(),
+                    "reloading" => "Loading the chat model again…".to_string(),
                     k => k.to_string(),
                 });
             }

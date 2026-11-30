@@ -12,6 +12,7 @@ mod commands;
 mod db;
 mod download;
 mod extract;
+mod imagegen;
 mod gui;
 mod host;
 mod llm;

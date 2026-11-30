@@ -44,6 +44,17 @@ pub fn assistant(name: &str, instructions: &str) -> String {
     format!("\n\n# Your role in this chat: {}\nThe user set this chat up with these standing instructions; they take priority over the general style above.\n{text}", name.trim())
 }
 
+/// How to ask for pictures (`generate_image`) with the image model chosen in Settings → Images.
+pub fn images(m: &crate::imagegen::ImageModel) -> String {
+    format!(
+        "\n\n# Images\n`generate_image` makes pictures ({name}, {tag}). Plan the picture first (subject, composition, style, lighting, details left open), then write the prompt as {style} Lumen adds quality tags and negatives. \
+Explicit content between adults is allowed on request; never minors in anything sexual or nude - refuse that. Your turn ends with the image.",
+        name = m.name,
+        tag = m.tag,
+        style = m.style
+    )
+}
+
 /// Told with every message that carries files: how attachments reach the model.
 pub const ATTACHMENTS: &str = r#"
 

@@ -195,6 +195,16 @@ pub fn definitions(project: bool, web: bool) -> Vec<Value> {
             json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
         ));
     }
+    v.push(func(
+        "generate_image",
+        "Generate an image on this PC with the image model chosen in Settings and show it to the user. Use it whenever the user asks you to draw, paint, render, create or generate a picture. Write `prompt` in the style the image model expects (see 'Images' in your instructions), from the user's description plus sensible details they left open. Lumen downloads and loads everything itself; the image appears in the chat with a progress bar, and your turn ends with it.",
+        json!({"type": "object", "properties": {
+            "prompt": {"type": "string", "description": "What to draw, written for the image model (see 'Images'). Don't repeat the quality tags Lumen adds itself."},
+            "negative_prompt": {"type": "string", "description": "Optional: things to keep out of this particular image (Lumen adds the usual quality negatives itself)"},
+            "orientation": {"type": "string", "enum": ["square", "portrait", "landscape", "tall", "wide"], "description": "portrait for one standing person, landscape for scenes; square when unsure"},
+            "seed": {"type": "integer", "description": "Optional: reuse a seed from an earlier image to vary it slightly; omit for a new image"}
+        }, "required": ["prompt"]}),
+    ));
     v
 }
 
@@ -445,6 +455,26 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
             Ok(ToolOutput {
                 content: format!("Local time: {dt} ({weekday}), UTC{offset}, time zone: {tz}"),
                 display: json!({"kind": "datetime", "text": format!("{dt} · {weekday} · UTC{offset}")}),
+                ok: true,
+            })
+        }
+        "generate_image" => {
+            let req = crate::imagegen::Request {
+                prompt: s(a, "prompt")?.to_string(),
+                negative: a["negative_prompt"].as_str().unwrap_or("").to_string(),
+                orientation: a["orientation"].as_str().unwrap_or("square").to_string(),
+                seed: a["seed"].as_i64().unwrap_or(-1),
+            };
+            let g = crate::imagegen::generate(ctx.app, ctx.chat_id, call_id, req, ctx.cancel).await?;
+            Ok(ToolOutput {
+                content: format!(
+                    "The image was generated and is shown to the user ({}×{}, {}, seed {}). Prompt used: {}",
+                    g.width, g.height, g.model, g.seed, g.prompt
+                ),
+                display: json!({
+                    "kind": "image", "file": g.file, "width": g.width, "height": g.height, "seed": g.seed, "prompt": g.prompt,
+                    "negative": g.negative, "model": g.model, "elapsed_ms": g.elapsed_ms, "unloaded_chat_model": g.unloaded_chat_model,
+                }),
                 ok: true,
             })
         }
