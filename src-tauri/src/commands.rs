@@ -103,7 +103,7 @@ pub fn get_logs(state: S) -> Vec<String> {
 // ---------------- chats ----------------
 
 pub fn create_chat(state: S, project_id: Option<String>, assistant_id: Option<String>) -> R<Value> {
-    let title = default_title(&state.settings.read().ui_lang);
+    let title = default_title();
     let mut c = state.db.create_chat(project_id.as_deref(), title).map_err(e)?;
     if assistant_id.is_some() {
         state.db.set_chat_assistant(&c.id, assistant_id.as_deref()).map_err(e)?;

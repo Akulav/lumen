@@ -77,9 +77,8 @@ fn units_of(rel: &str, text: &str, max_tokens: usize) -> Vec<Unit> {
     out
 }
 
-fn batch_prompt(focus: &str, lang: &str) -> String {
+fn batch_prompt(focus: &str) -> String {
     let focus = if focus.trim().is_empty() { String::new() } else { format!("\nThe user asked to focus on: {}. Prioritise that, but still report other serious problems.\n", focus.trim()) };
-    let lang = if lang == "ro" { "Romanian (with correct diacritics: ă â î ș ț)" } else { "English" };
     format!(
         r#"You are a meticulous senior code reviewer auditing a large project in parts. You receive some of its files, each line prefixed with its line number.
 Report only real, specific problems you can see in THIS code:
@@ -89,7 +88,7 @@ Report only real, specific problems you can see in THIS code:
 - serious maintainability problems (duplicated logic that will diverge, dead code that hides bugs).
 Do NOT report style preferences, formatting, missing comments, or guesses about code you cannot see. Be precise: the path exactly as shown, the line number from the prefix, a short title, why it is a problem and a concrete fix. If the code looks fine, return an empty list; an empty list is a good answer.
 Severity: critical = security hole, data loss or crash in normal use; high = wrong behaviour; medium = edge-case bug or risky code; low = maintainability; info = minor.{focus}
-Write title, detail and suggestion in {lang}."#
+Write title, detail and suggestion in English."#
     )
 }
 
@@ -128,14 +127,9 @@ pub async fn review(state: &AppState, app: Option<&AppHandle>, folder: &str, a: 
     let sub = a["path"].as_str().unwrap_or("").to_string();
     let glob = a["glob"].as_str().map(String::from);
     let focus = a["focus"].as_str().unwrap_or("").to_string();
-    let lang = match a["language"].as_str() {
-        Some("ro") => "ro".to_string(),
-        Some(_) => "en".to_string(),
-        None => if state.settings.read().reply_lang == "ro" { "ro".into() } else { "en".into() },
-    };
     let max_files = a["max_files"].as_u64().unwrap_or(400).clamp(1, 3000) as usize;
     let n_ctx = state.info.read().n_ctx.max(4096) as usize;
-    let sys = batch_prompt(&focus, &lang);
+    let sys = batch_prompt(&focus);
     // half the window for code, the rest for the instructions, the answer and the estimate's error
     let batch_tokens = (n_ctx / 2).saturating_sub(est(sys.len())).max(1500);
     let out_tokens = (n_ctx / 6).clamp(1024, 3072);

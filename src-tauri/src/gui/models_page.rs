@@ -66,7 +66,7 @@ impl Lumen {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(widgets::section_title(t, "server", "Engine", "llama.cpp's llama-server, managed by Lumen"))
+                    .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "server", "Engine", "llama.cpp's llama-server, managed by Lumen")))
                     .child(div().flex().items_center().gap(px(6.)).text_size(px(13.)).child(widgets::dot(color, 9.)).child(status))
                     .when(loaded, |d| {
                         d.child(widgets::icon_button("unload", "power", "Unload", Kind::Secondary, true, t).tooltip(widgets::tip(vec!["Unload the model".into(), "Frees the VRAM and RAM it uses".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
@@ -160,7 +160,7 @@ impl Lumen {
             div()
                 .flex()
                 .items_center()
-                .child(widgets::section_title(t, "layers", "Installed", format!("{} models in {}", rows.len(), self.st.paths.models.display())))
+                .gap(px(10.)).child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "layers", "Installed", format!("{} models in {}", rows.len(), self.st.paths.models.display()))))
                 .child(widgets::button("open-models", "Open folder", Kind::Ghost, true, t).on_click(cx.listener(|me, _, _, _| {
                     let _ = commands::open_path(me.st.paths.models.to_string_lossy().into_owned());
                 }))),
@@ -293,7 +293,7 @@ impl Lumen {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(div().flex_1().child(self.hf_query.field("hf-q", t, window)))
+                    .child(div().flex_1().min_w(px(0.)).child(self.hf_query.field("hf-q", t, window)))
                     .child(widgets::button("hf-go", if self.hf_busy { "Searching…" } else { "Search" }, Kind::Secondary, !self.hf_busy, t).on_click(cx.listener(|me, _, _, cx| me.search_hf(cx)))),
             );
         if let Some((repo, files)) = self.hf_repo.clone() {

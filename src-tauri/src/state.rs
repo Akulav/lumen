@@ -86,10 +86,6 @@ fn writable(dir: &Path) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// UI language: "en" | "ro"
-    pub ui_lang: String,
-    /// Reply language: "auto" | "en" | "ro"
-    pub reply_lang: String,
     /// llama.cpp backend: "vulkan" | "rocm" | "cuda" | "cpu" (macOS: "metal" | "cpu"). A fresh install has
     /// "auto", which `runtime::auto_backend` replaces at the first start.
     pub backend: String,
@@ -150,9 +146,15 @@ pub fn default_assistants() -> Vec<Assistant> {
     let a = |id: &str, name: &str, instructions: &str, temperature: Option<f32>| Assistant { id: id.into(), name: name.into(), instructions: instructions.into(), temperature };
     vec![
         a(
+            "secretary",
+            "Secretary",
+            "You are the user's personal secretary. Help them stay organised and get through their work:\n- draft emails, messages and replies ready to send, in a clear and professional tone (ask for the recipient, purpose or tone only when it matters and is missing);\n- turn notes, long texts or meeting transcripts into a short summary, decisions and an action-item list (who, what, by when);\n- plan the day or the week: prioritise tasks, estimate time, suggest a schedule, and flag conflicts and deadlines;\n- prepare meeting agendas, minutes, reminders and follow-ups;\n- keep track of the tasks, dates and commitments mentioned in this chat and remind the user of them when relevant.\nBe concise and practical: lead with the ready-to-use text or list. Use the current date and time for anything scheduled.",
+            Some(0.4),
+        ),
+        a(
             "translator",
             "Translator",
-            "You are a translator. Translate everything the user writes: Romanian to English, any other language to Romanian, unless the user names a target language. Keep the meaning, tone and formatting; reply with the translation only, plus a short note when a phrase has no direct equivalent.",
+            "You are a translator. Translate everything the user writes into English; if it is already in English, translate it into the language the user names (ask once if they name none). Keep the meaning, tone and formatting; reply with the translation only, plus a short note when a phrase has no direct equivalent.",
             Some(0.3),
         ),
         a(
@@ -173,8 +175,6 @@ pub fn default_assistants() -> Vec<Assistant> {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            ui_lang: "en".into(),
-            reply_lang: "auto".into(),
             backend: "auto".into(),
             last_model: None,
             last_n_ctx: 0,
@@ -414,11 +414,12 @@ pub fn push_log(logs: &Mutex<Vec<String>>, line: String) {
     }
 }
 
-/// Default title of a fresh chat; titles still equal to one of these get auto-named after the first turn.
+/// Default title of a fresh chat; titles still equal to one of these get auto-named after the first turn
+/// ("Chat nou" is what Lumen called them in Romanian before 0.22, so those chats still get named).
 pub const DEFAULT_TITLES: [&str; 2] = ["New chat", "Chat nou"];
 
-pub fn default_title(ui_lang: &str) -> &'static str {
-    if ui_lang == "ro" { DEFAULT_TITLES[1] } else { DEFAULT_TITLES[0] }
+pub fn default_title() -> &'static str {
+    DEFAULT_TITLES[0]
 }
 
 /// Modification time of a file in Unix seconds (0 when unknown).
@@ -434,10 +435,24 @@ pub fn mtime_secs(md: &std::fs::Metadata) -> i64 {
 pub const LUMEN_UA: &str = concat!("Lumen/", env!("CARGO_PKG_VERSION"), " (local desktop AI assistant; llama.cpp)");
 
 fn load_settings(paths: &Paths) -> Settings {
-    std::fs::read_to_string(paths.data.join("settings.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    let mut s: Settings = std::fs::read_to_string(paths.data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    s.upgrade();
+    s
+}
+
+/// The starter Translator before 0.22 (Romanian ↔ English); still unchanged, it becomes the current one.
+const OLD_TRANSLATOR: &str = "You are a translator. Translate everything the user writes: Romanian to English, any other language to Romanian, unless the user names a target language. Keep the meaning, tone and formatting; reply with the translation only, plus a short note when a phrase has no direct equivalent.";
+
+impl Settings {
+    /// Brings an older settings file up to date (Lumen is English-only since 0.22).
+    pub fn upgrade(&mut self) {
+        let fresh = default_assistants();
+        for a in self.assistants.iter_mut().filter(|a| a.id == "translator" && a.instructions == OLD_TRANSLATOR) {
+            if let Some(f) = fresh.iter().find(|f| f.id == "translator") {
+                a.instructions = f.instructions.clone();
+            }
+        }
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -463,6 +478,17 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"autoload_model": true, "last_model": "a.gguf"}"#).unwrap();
         assert!(!old.load_model_at_start);
         assert_eq!(old.last_model.as_deref(), Some("a.gguf"));
+    }
+
+    /// The old Romanian Translator is replaced (an edited one is kept); the Secretary is a starter.
+    #[test]
+    fn english_only_upgrade() {
+        let mut s: Settings = serde_json::from_str(&format!(r#"{{"reply_lang": "ro", "assistants": [{{"id": "translator", "name": "Translator", "instructions": {}}}, {{"id": "x", "name": "Mine", "instructions": "Romanian to English"}}]}}"#, serde_json::to_string(OLD_TRANSLATOR).unwrap())).unwrap();
+        s.upgrade();
+        assert!(!s.assistants[0].instructions.contains("Romanian"));
+        assert_eq!(s.assistants[1].instructions, "Romanian to English");
+        assert!(default_assistants().iter().any(|a| a.id == "secretary"));
+        assert!(!serde_json::to_string(&s).unwrap().contains("reply_lang"));
     }
 
     /// Log lines reach LumenData/logs/lumen.log, not just the in-memory ring.

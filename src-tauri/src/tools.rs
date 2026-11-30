@@ -162,7 +162,6 @@ pub fn definitions(project: bool, web: bool) -> Vec<Value> {
                 "path": {"type": "string", "description": "Folder or file to audit, default the whole project"},
                 "glob": {"type": "string", "description": "File filter such as *.rs or src/**/*.ts"},
                 "focus": {"type": "string", "description": "Optional emphasis, e.g. security, error handling, concurrency"},
-                "language": {"type": "string", "enum": ["en", "ro"], "description": "Language of the user's messages; findings are written in it"},
                 "max_files": {"type": "integer", "description": "Default 400"}
             }}),
         ));

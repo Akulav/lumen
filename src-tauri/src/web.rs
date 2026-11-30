@@ -166,9 +166,7 @@ fn instant_answer_hits(v: &Value) -> Vec<SearchHit> {
 }
 
 async fn wikipedia(state: &AppState, query: &str, n: usize) -> Result<Vec<SearchHit>> {
-    // Romanian-looking queries also search ro.wikipedia.org
-    let ro = query.chars().any(|c| "ăâîșțşţĂÂÎȘȚ".contains(c));
-    let langs: &[&str] = if ro { &["ro", "en"] } else { &["en"] };
+    let langs: &[&str] = &["en"];
     let mut out = Vec::new();
     for lang in langs {
         let mut attempt = 0;
@@ -225,7 +223,7 @@ pub async fn fetch(state: &AppState, url: &str) -> Result<Page> {
     }
     let resp = req
         .header("Accept", "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9,ro;q=0.8")
+        .header("Accept-Language", "en-US,en;q=0.9")
         .timeout(Duration::from_secs(20))
         .send()
         .await?;

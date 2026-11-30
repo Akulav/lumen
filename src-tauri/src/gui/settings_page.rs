@@ -3,10 +3,13 @@
 
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ScrollHandle, SharedString, Window};
 
+use serde_json::Value;
+
 use super::app::Lumen;
 use super::widgets::{self, Editor, Kind};
 use crate::commands;
 use crate::host::State;
+use crate::mcp;
 use crate::state::Assistant;
 
 /// Settings' tabs: (key, icon, name). `Lumen::settings_tab` holds the open one.
@@ -20,11 +23,98 @@ pub const TABS: [(&str, &str, &str); 7] = [
     ("system", "gear", "System"),
 ];
 
+/// One assistant being edited in Settings → Assistants (a row that opens to show its fields).
+pub struct AssistantEdit {
+    /// None: added in this session, gets an id when saved
+    pub id: Option<String>,
+    pub name: Editor,
+    pub instructions: Editor,
+    pub temperature: Option<f32>,
+    pub open: bool,
+}
+
+impl AssistantEdit {
+    fn new(cx: &mut Context<Lumen>, a: Option<&Assistant>, open: bool) -> Self {
+        let mut name = Editor::new(cx, "Name", false);
+        name.max_len = 60;
+        let mut instructions = Editor::area(cx, "Instructions: who it is and how it answers");
+        if let Some(a) = a {
+            name.set(a.name.clone());
+            instructions.set(a.instructions.clone());
+        }
+        Self { id: a.map(|a| a.id.clone()).filter(|id| !id.is_empty()), name, instructions, temperature: a.and_then(|a| a.temperature), open }
+    }
+}
+
+/// One MCP server being edited in Settings → Web & tools.
+pub struct McpEdit {
+    pub name: Editor,
+    /// the command line (local program) or the http(s) address
+    pub target: Editor,
+    /// environment variables (program) or headers (address): `KEY=value; …`
+    pub env: Editor,
+    pub trust: bool,
+    pub disabled: bool,
+    /// kept as it was (only settable in pasted configurations)
+    pub cwd: Option<String>,
+    pub open: bool,
+}
+
+impl McpEdit {
+    fn new(cx: &mut Context<Lumen>, c: Option<&mcp::ServerConfig>, open: bool) -> Self {
+        let mut name = Editor::new(cx, "Name (e.g. files)", false);
+        name.max_len = 40;
+        let mut target = Editor::new(cx, "npx -y @modelcontextprotocol/server-filesystem C:/notes   or   https://…/mcp", false);
+        let mut env = Editor::new(cx, "KEY=value; OTHER=value", false);
+        if let Some(c) = c {
+            name.set(c.name.clone());
+            match (&c.command, &c.url) {
+                (Some(cmd), _) => {
+                    target.set(mcp::join_command(cmd, &c.args));
+                    env.set(mcp::fmt_pairs(&c.env, "="));
+                }
+                (None, Some(u)) => {
+                    target.set(u.clone());
+                    env.set(mcp::fmt_pairs(&c.headers, ": "));
+                }
+                _ => {}
+            }
+        }
+        Self { name, target, env, trust: c.is_some_and(|c| c.trust), disabled: c.is_some_and(|c| c.disabled), cwd: c.and_then(|c| c.cwd.clone()), open }
+    }
+
+    fn is_url(&self) -> bool {
+        let t = self.target.text.trim();
+        t.starts_with("http://") || t.starts_with("https://")
+    }
+
+    /// The server as configured, or why it can't be.
+    fn config(&self) -> Result<mcp::ServerConfig, String> {
+        let name = self.name.text.trim().to_string();
+        let target = self.target.text.trim();
+        if target.is_empty() {
+            return Err(format!("MCP server \"{name}\" needs a command or an address."));
+        }
+        let mut c = mcp::ServerConfig { name, command: None, args: vec![], env: vec![], cwd: None, url: None, headers: vec![], trust: self.trust, disabled: self.disabled };
+        if self.is_url() {
+            c.url = Some(target.to_string());
+            c.headers = mcp::parse_pairs(&self.env.text);
+        } else {
+            let mut words = mcp::split_command(target).into_iter();
+            c.command = words.next();
+            c.args = words.collect();
+            c.env = mcp::parse_pairs(&self.env.text);
+            c.cwd = self.cwd.clone();
+        }
+        Ok(c)
+    }
+}
+
 impl Lumen {
     pub fn reload_settings_fields(&mut self, cx: &mut Context<Self>) {
         let s = self.settings.clone();
         let mut f = |k: &'static str, v: String, hint: &str, multi: bool, secret: bool| {
-            let mut e = Editor::new(cx, hint.to_string(), multi);
+            let mut e = if multi { Editor::area(cx, hint.to_string()) } else { Editor::new(cx, hint.to_string(), false) };
             e.set(v);
             e.secret = secret;
             (k, e)
@@ -33,34 +123,46 @@ impl Lumen {
             f("custom_instructions", s.custom_instructions.clone(), "Always-on guidance for every chat (e.g. \"I use Windows and PowerShell\")", true, false),
             f("search_key", s.search_key.clone(), "API key for Brave or Tavily", false, true),
             f("searxng_url", s.searxng_url.clone(), "https://your-searxng.example", false, false),
-            f("mcp_config", s.mcp_config.clone(), "{\"mcpServers\": {\"name\": {\"command\": \"npx\", \"args\": [\"…\"]}}}", true, false),
-            f("api_port", s.api_port.to_string(), "8080", false, false),
+            f("api_port", s.api_port.to_string(), "1235", false, false),
             f("api_key", s.api_key.clone(), "Optional key (required for LAN access)", false, true),
         ]
         .into_iter()
         .collect();
-        self.assistant_edits = s
-            .assistants
-            .iter()
-            .map(|a| {
-                let mut n = Editor::new(cx, "Name", false);
-                n.set(a.name.clone());
-                let mut i = Editor::new(cx, "Instructions: who it is and how it answers", true);
-                i.set(a.instructions.clone());
-                (n, i)
-            })
-            .collect();
+        self.assistant_edits = s.assistants.iter().map(|a| AssistantEdit::new(cx, Some(a), false)).collect();
+        self.mcp_edits = mcp::parse_config(&s.mcp_config).unwrap_or_default().iter().map(|c| McpEdit::new(cx, Some(c), false)).collect();
         self.project_edits = self
             .projects
             .clone()
             .into_iter()
             .map(|p| {
-                let mut e = Editor::new(cx, "Instructions for this project (how to build it, conventions…)", true);
+                let mut e = Editor::area(cx, "Instructions for this project (how to build it, conventions…)");
                 e.set(p.instructions);
                 (p.id, e)
             })
             .collect();
         self.settings_dirty = false;
+    }
+
+    /// Adds the servers of an `mcpServers` JSON on the clipboard (a server with the same name is replaced).
+    fn paste_mcp(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        match mcp::parse_config(&text) {
+            Ok(list) if !list.is_empty() => {
+                let n = list.len();
+                for c in list {
+                    let e = McpEdit::new(cx, Some(&c), false);
+                    match self.mcp_edits.iter().position(|m| m.name.text.trim() == c.name) {
+                        Some(i) => self.mcp_edits[i] = e,
+                        None => self.mcp_edits.push(e),
+                    }
+                }
+                self.settings_dirty = true;
+                self.toast(format!("Added {n} server{} from the clipboard. Save changes to use them.", if n == 1 { "" } else { "s" }), false);
+            }
+            Ok(_) => self.toast("Copy an MCP configuration ({\"mcpServers\": {…}}) first, then paste it here.", true),
+            Err(e) => self.toast(format!("The clipboard doesn't hold an MCP configuration: {e}"), true),
+        }
+        cx.notify();
     }
 
     /// Applies `self.settings` (and, when `with_fields`, the text fields) to the backend.
@@ -79,27 +181,36 @@ impl Lumen {
         self.settings.custom_instructions = get(self, "custom_instructions");
         self.settings.search_key = get(self, "search_key").trim().to_string();
         self.settings.searxng_url = get(self, "searxng_url").trim().to_string();
-        self.settings.mcp_config = get(self, "mcp_config");
         self.settings.api_key = get(self, "api_key").trim().to_string();
         match get(self, "api_port").trim().parse::<u16>() {
             Ok(p) if p >= 1024 => self.settings.api_port = p,
             _ => self.toast("The API port must be a number from 1024 to 65535.", true),
         }
-        if !self.settings.mcp_config.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&self.settings.mcp_config).is_err() {
-            self.toast("The MCP configuration is not valid JSON; fix it before saving.", true);
-            return;
+        // MCP servers: rows without a name are dropped; each named one needs a command or an address
+        let mut servers = Vec::new();
+        for m in self.mcp_edits.iter().filter(|m| !m.name.text.trim().is_empty()) {
+            match m.config() {
+                Ok(c) if servers.iter().any(|s: &mcp::ServerConfig| s.name == c.name) => {
+                    return self.toast(format!("Two MCP servers are called \"{}\"; rename one.", c.name), true);
+                }
+                Ok(c) => servers.push(c),
+                Err(e) => return self.toast(e, true),
+            }
         }
-        let olds = self.settings.assistants.clone();
+        let mcp_config = mcp::to_config(&servers);
+        if let Err(e) = mcp::parse_config(&mcp_config) {
+            return self.toast(e.to_string(), true);
+        }
+        self.settings.mcp_config = mcp_config;
         self.settings.assistants = self
             .assistant_edits
             .iter()
-            .enumerate()
-            .filter(|(_, (n, _))| !n.text.trim().is_empty())
-            .map(|(i, (n, ins))| Assistant {
-                id: olds.get(i).map(|a| a.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: n.text.trim().to_string(),
-                instructions: ins.text.trim().to_string(),
-                temperature: olds.get(i).and_then(|a| a.temperature),
+            .filter(|a| !a.name.text.trim().is_empty())
+            .map(|a| Assistant {
+                id: a.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                name: a.name.text.trim().to_string(),
+                instructions: a.instructions.text.trim().to_string(),
+                temperature: a.temperature,
             })
             .collect();
         let changed: Vec<(String, String, String)> = self
@@ -181,44 +292,185 @@ impl Lumen {
                         .items_center()
                         .gap(px(10.))
                         .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "user", "Assistants", "Standing instructions you pick per chat, from the chat's header")))
-                        .child(widgets::icon_button("add-assistant", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
-                            let n = Editor::new(cx, "Name", false);
-                            let i = Editor::new(cx, "Instructions: who it is and how it answers", true);
-                            window.focus(&n.focus);
-                            me.assistant_edits.push((n, i));
+                        .child(widgets::icon_button("add-assistant", "plus", "New", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
+                            for a in me.assistant_edits.iter_mut() {
+                                a.open = false;
+                            }
+                            let a = AssistantEdit::new(cx, None, true);
+                            window.focus(&a.name.focus);
+                            me.assistant_edits.push(a);
                             me.settings_dirty = true;
                             cx.notify();
                         }))),
                 );
                 if self.assistant_edits.is_empty() {
-                    card = card.child(note("No assistants yet. Add one to give a chat a role, like a translator or a code reviewer."));
+                    card = card.child(note("No assistants yet. Add one to give a chat a role, like a secretary or a code reviewer."));
                 }
-                for (i, (n, ins)) in self.assistant_edits.iter().enumerate() {
-                    let name = n.render(("as-name", i), t, window).h(px(34.)).px(px(12.)).flex().items_center().rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2).font_weight(FontWeight::MEDIUM);
-                    let body = ins.render(("as-ins", i), t, window).min_h(px(64.)).p(px(12.)).rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2);
-                    card = card.child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .p(px(12.))
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(t.line)
-                            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(8.)).child(name).child(body))
-                            .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
-                                if i < me.assistant_edits.len() {
-                                    me.assistant_edits.remove(i);
-                                    me.settings_dirty = true;
+                for (i, a) in self.assistant_edits.iter().enumerate() {
+                    let name = a.name.text.trim();
+                    let head = widgets::list_row(
+                        ("as-row", i),
+                        t,
+                        a.open,
+                        div().size(px(30.)).flex_none().rounded(px(15.)).bg(t.accent_soft).flex().items_center().justify_center().child(widgets::icon("user", 15., t.accent)),
+                        if name.is_empty() { "New assistant".to_string() } else { name.to_string() },
+                        if a.instructions.text.trim().is_empty() { "No instructions yet".to_string() } else { widgets::one_line(&a.instructions.text, 110) },
+                        a.temperature.map(|x| widgets::chip(t, format!("temp {}", fmt_f(x)), t.text3)),
+                    )
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        if let Some(a) = me.assistant_edits.get_mut(i) {
+                            a.open = !a.open;
+                        }
+                        cx.notify();
+                    }))
+                    .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                        cx.stop_propagation();
+                        if i < me.assistant_edits.len() {
+                            me.assistant_edits.remove(i);
+                            me.settings_dirty = true;
+                        }
+                        cx.notify();
+                    })));
+                    let mut row = div().flex().flex_col().rounded(px(12.)).border_1().border_color(if a.open { t.line2 } else { t.line }).child(head);
+                    if a.open {
+                        row = row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .px(px(12.))
+                                .pb(px(12.))
+                                .child(field!("Name", self.boxed(&a.name, ("as-name", i), window)))
+                                .child(field!("Instructions", self.boxed(&a.instructions, ("as-ins", i), window)))
+                                .child(field!("Temperature", {
+                                    let cur = a.temperature.map(fmt_f).unwrap_or_else(|| "chat".into());
+                                    let opts = vec![("chat", format!("From Chat ({})", fmt_f(s.temperature))), ("0.2", "Precise 0.2".into()), ("0.4", "Focused 0.4".into()), ("0.7", "Balanced 0.7".into()), ("1", "Creative 1.0".into())];
+                                    let (seg, items) = widgets::segmented("as-temp", opts, &cur, t);
+                                    div().flex().child(seg.children(items.into_iter().map(|(v, el)| {
+                                        el.on_click(cx.listener(move |me, _, _, cx| {
+                                            if let Some(a) = me.assistant_edits.get_mut(i) {
+                                                a.temperature = v.parse().ok();
+                                                me.settings_dirty = true;
+                                            }
+                                            cx.notify();
+                                        }))
+                                    })))
+                                })),
+                        );
+                    }
+                    card = card.child(row);
+                }
+                // starter assistants not in the list (new ones arrive with updates, e.g. Secretary)
+                let have: Vec<&str> = self.assistant_edits.iter().filter_map(|a| a.id.as_deref()).collect();
+                let templates: Vec<Assistant> = crate::state::default_assistants().into_iter().filter(|a| !have.contains(&a.id.as_str())).collect();
+                if !templates.is_empty() {
+                    card = card.child(div().flex().flex_wrap().items_center().gap(px(6.)).pt(px(4.)).child(div().text_size(px(12.)).text_color(t.text3).mr(px(4.)).child("Add a ready-made one:")).children(templates.into_iter().map(|tpl| {
+                        widgets::icon_button(SharedString::from(format!("tpl-{}", tpl.id)), "plus", tpl.name.clone(), Kind::Secondary, true, t)
+                            .h(px(28.))
+                            .tooltip(widgets::tip(vec![tpl.name.clone(), widgets::one_line(&tpl.instructions, 160)], t.dark))
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                for a in me.assistant_edits.iter_mut() {
+                                    a.open = false;
                                 }
+                                me.assistant_edits.push(AssistantEdit::new(cx, Some(&tpl), true));
+                                me.settings_dirty = true;
                                 cx.notify();
-                            }))),
-                    );
+                            }))
+                    })));
                 }
                 vec![card.into_any_element()]
             }
             "tools" => {
-                let mcp_rows: Vec<(String, String)> = self.mcp["servers"].as_array().or(self.mcp.as_array()).map(|a| a.iter().map(|s| (s["name"].as_str().unwrap_or("?").to_string(), s["state"].as_str().or(s["status"].as_str()).unwrap_or("").to_string())).collect()).unwrap_or_default();
-                let no_servers = mcp_rows.is_empty();
+                let live: Vec<Value> = self.mcp["servers"].as_array().or(self.mcp.as_array()).cloned().unwrap_or_default();
+                let saved = !mcp::parse_config(&s.mcp_config).unwrap_or_default().is_empty();
+                let mut mcp_card = widgets::card(t).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from Model Context Protocol servers")))
+                        .child(widgets::icon_button("mcp-paste", "clip", "Paste config", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Add servers from the clipboard".into(), "Copy an {\"mcpServers\": …} block from a server's README first".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| me.paste_mcp(cx))))
+                        .child(widgets::icon_button("mcp-re", "refresh", "", Kind::Ghost, saved, t).tooltip(widgets::tip(vec!["Reconnect".into(), "Start the saved servers again".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            commands::mcp_reconnect(me.app.clone(), State(&me.st));
+                            me.toast("Reconnecting to the MCP servers…", false);
+                            cx.notify();
+                        })))
+                        .child(widgets::icon_button("mcp-add", "plus", "Add server", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
+                            for m in me.mcp_edits.iter_mut() {
+                                m.open = false;
+                            }
+                            let m = McpEdit::new(cx, None, true);
+                            window.focus(&m.name.focus);
+                            me.mcp_edits.push(m);
+                            me.settings_dirty = true;
+                            cx.notify();
+                        }))),
+                );
+                if self.mcp_edits.is_empty() {
+                    mcp_card = mcp_card.child(note("No servers yet. Add one (a program to start, or an http address), or paste a configuration you copied."));
+                }
+                for (i, m) in self.mcp_edits.iter().enumerate() {
+                    let name = m.name.text.trim().to_string();
+                    let st = live.iter().find(|x| x["name"].as_str() == Some(name.as_str()));
+                    let state = st.and_then(|x| x["state"].as_str()).unwrap_or(if m.disabled { "off" } else { "not started" }).to_string();
+                    let tools = st.and_then(|x| x["tools"].as_array()).map(|a| a.len()).unwrap_or(0);
+                    let error = st.and_then(|x| x["error"].as_str()).filter(|e| !e.is_empty()).map(str::to_string);
+                    let color = match state.as_str() {
+                        "ready" | "connected" => t.good,
+                        "error" | "failed" => t.bad,
+                        "off" => t.text3,
+                        _ => t.warn,
+                    };
+                    let summary = if m.target.text.trim().is_empty() { "No command or address yet".to_string() } else { widgets::one_line(&m.target.text, 90) };
+                    let badge = div().flex().gap(px(6.)).when(m.trust, |d| d.child(widgets::chip(t, "trusted", t.warn))).child(widgets::chip(t, if state == "ready" { format!("{tools} tools") } else { state.clone() }, color));
+                    let head = widgets::list_row(("mcp-row", i), t, m.open, div().size(px(30.)).flex_none().flex().items_center().justify_center().child(widgets::dot(color, 9.)), if name.is_empty() { "New server".to_string() } else { name.clone() }, summary, Some(badge))
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            if let Some(m) = me.mcp_edits.get_mut(i) {
+                                m.open = !m.open;
+                            }
+                            cx.notify();
+                        }))
+                        .child(widgets::icon_button(("mcp-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this server".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                            cx.stop_propagation();
+                            if i < me.mcp_edits.len() {
+                                me.mcp_edits.remove(i);
+                                me.settings_dirty = true;
+                            }
+                            cx.notify();
+                        })));
+                    let mut row = div().flex().flex_col().rounded(px(12.)).border_1().border_color(if m.open { t.line2 } else { t.line }).child(head);
+                    if m.open {
+                        let url = m.is_url();
+                        row = row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .px(px(12.))
+                                .pb(px(12.))
+                                .child(field!("Name", self.boxed(&m.name, ("mcp-name", i), window)))
+                                .child(field!("Command to start it, or its http(s) address", self.boxed(&m.target, ("mcp-target", i), window)))
+                                .child(field!(if url { "Headers (optional)" } else { "Environment variables (optional)" }, self.boxed(&m.env, ("mcp-env", i), window)))
+                                .when_some(error, |d, e| d.child(div().text_size(px(12.)).text_color(t.bad).child(e)))
+                                .child(widgets::switch_row(("mcp-on", i), "Enabled", "Off: kept here, but not started", !m.disabled, t).on_click(cx.listener(move |me, _, _, cx| {
+                                    if let Some(m) = me.mcp_edits.get_mut(i) {
+                                        m.disabled = !m.disabled;
+                                        me.settings_dirty = true;
+                                    }
+                                    cx.notify();
+                                })))
+                                .child(widgets::switch_row(("mcp-trust", i), "Trust its tools", "Its tools run without asking you first", m.trust, t).on_click(cx.listener(move |me, _, _, cx| {
+                                    if let Some(m) = me.mcp_edits.get_mut(i) {
+                                        m.trust = !m.trust;
+                                        me.settings_dirty = true;
+                                    }
+                                    cx.notify();
+                                }))),
+                        );
+                    }
+                    mcp_card = mcp_card.child(row);
+                }
+                mcp_card = mcp_card.child(note("Each tool call asks you first unless its server is trusted. Changes apply with Save changes."));
                 vec![
                     widgets::card(t)
                         .child(widgets::section_title(t, "globe", "Web search", "Used when Web is on in a chat; official search APIs only"))
@@ -226,23 +478,7 @@ impl Lumen {
                         .when(s.search_provider == "brave" || s.search_provider == "tavily", |d| d.child(field!("API key", self.boxed_field("search_key", window))))
                         .when(s.search_provider == "searxng", |d| d.child(field!("SearXNG address", self.boxed_field("searxng_url", window))))
                         .into_any_element(),
-                    widgets::card(t)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from Model Context Protocol servers")))
-                                .child(widgets::button("mcp-re", "Reconnect", Kind::Secondary, !no_servers, t).on_click(cx.listener(|me, _, _, cx| {
-                                    commands::mcp_reconnect(me.app.clone(), State(&me.st));
-                                    cx.notify();
-                                }))),
-                        )
-                        .when(no_servers, |d| d.child(note("No servers yet. Paste an mcpServers configuration below and save.")))
-                        .children(mcp_rows.into_iter().map(|(n, s)| div().flex().items_center().gap(px(8.)).text_size(px(12.5)).child(widgets::dot(if s == "ready" || s == "connected" { t.good } else if s.contains("error") || s == "failed" { t.bad } else { t.warn }, 8.)).child(n).child(div().text_color(t.text3).child(s))))
-                        .child(field!("Configuration (JSON)", self.boxed_field("mcp_config", window).min_h(px(110.)).font_family(super::theme::MONO)))
-                        .child(note("Each tool call asks you first, unless its server has \"trust\": true."))
-                        .into_any_element(),
+                    mcp_card.into_any_element(),
                 ]
             }
             "projects" => {
@@ -268,7 +504,7 @@ impl Lumen {
                         if indexing { " · indexing…" } else { "" }
                     );
                     let (pid1, pid2, folder) = (p.id.clone(), p.id.clone(), p.folder.clone());
-                    let editor = self.project_edits.iter().find(|(id, _)| *id == p.id).map(|(_, e)| e.render(("proj-ins", i), t, window).min_h(px(48.)).p(px(12.)).rounded(px(9.)).bg(t.surface2).border_1().border_color(t.line2));
+                    let editor = self.project_edits.iter().find(|(id, _)| *id == p.id).map(|(_, e)| self.boxed(e, ("proj-ins", i), window));
                     card = card.child(
                         div()
                             .flex()
@@ -335,7 +571,6 @@ impl Lumen {
             _ => vec![
                 widgets::card(t)
                     .child(widgets::section_title(t, "chat", "Replies", "How the model writes"))
-                    .child(field!("Reply language", choice!("reply-lang", reply_lang, vec![("auto", "Same as my message".to_string()), ("en", "English".into()), ("ro", "Romanian".into())], s.reply_lang)))
                     .child(field!("Temperature (creativity)", choice!("temp", temperature, vec![("0.2", "Precise 0.2".to_string()), ("0.5", "Balanced 0.5".into()), ("0.7", "Default 0.7".into()), ("1", "Creative 1.0".into())], fmt_f(s.temperature))))
                     .child(field!("Top-p", choice!("top-p", top_p, vec![("0.8", "0.8".to_string()), ("0.9", "0.9".into()), ("0.95", "0.95".into()), ("1", "1.0".into())], fmt_f(s.top_p))))
                     .child(switch!("thinking", thinking, "Think by default", "New messages start with Think on (slower, better for hard questions)"))
@@ -346,7 +581,7 @@ impl Lumen {
                     .into_any_element(),
                 widgets::card(t)
                     .child(widgets::section_title(t, "edit", "Custom instructions", "Added to every chat"))
-                    .child(self.boxed_field("custom_instructions", window).min_h(px(96.)))
+                    .child(self.boxed_field("custom_instructions", window))
                     .child(note("Applies with Save changes."))
                     .into_any_element(),
             ],
@@ -400,18 +635,18 @@ impl Lumen {
     }
 
     fn boxed_field(&self, key: &'static str, window: &Window) -> gpui::Stateful<gpui::Div> {
-        let t = self.theme;
         match self.fields.get(key) {
-            Some(e) => {
-                let focused = e.focus.is_focused(window);
-                let base = e.render(SharedString::from(format!("f-{key}")), t, window).px(px(12.)).rounded(px(10.)).bg(t.surface).border_1().border_color(if focused { t.brand_a } else { t.line2 });
-                if e.multiline {
-                    base.py(px(8.))
-                } else {
-                    base.h(px(36.)).flex().items_center()
-                }
-            }
+            Some(e) => self.boxed(e, SharedString::from(format!("f-{key}")), window),
             None => div().id(SharedString::from(format!("f-{key}"))),
+        }
+    }
+
+    /// An editor in its box: one line, or a multi-line area that grows and then scrolls.
+    fn boxed(&self, e: &Editor, id: impl Into<gpui::ElementId>, window: &Window) -> gpui::Stateful<gpui::Div> {
+        if e.multiline {
+            e.area_box(id, self.theme, window, 84., 260.)
+        } else {
+            e.field(id, self.theme, window)
         }
     }
 

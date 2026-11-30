@@ -1,5 +1,5 @@
 ﻿; Lumen's Windows setup (Inno Setup 6): the usual wizard - Welcome, License, Folder, Shortcuts, Install,
-; Finish (with "Launch Lumen") - in English or Romanian, per user, no administrator rights, with its
+; Finish (with "Launch Lumen") - in English, per user, no administrator rights, with its
 ; uninstaller (Settings -> Apps and the Start menu). The release workflow builds it:
 ;
 ;   iscc /DAppVersion=0.9.0 /DExe=<path>\lumen.exe /O<out dir> src-tauri\installer\lumen.iss
@@ -67,21 +67,17 @@ WizardImageFile=wizard-large.bmp,wizard-large-200.bmp
 WizardSmallImageFile=wizard-small.bmp,wizard-small-200.bmp
 Compression=lzma2/max
 SolidCompression=yes
-ShowLanguageDialog=auto
+ShowLanguageDialog=no
 ; (a running Lumen is closed - it takes llama-server with it - before its program is replaced)
 CloseApplications=force
 RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-; (Romanian.isl translates the visible texts; anything it leaves out comes from Default.isl)
-Name: "romanian"; MessagesFile: "compiler:Default.isl,Romanian.isl"
 
 [CustomMessages]
 english.AppComment=Chat with local AI models on this computer - made by Akulav
-romanian.AppComment=Conversații cu modele AI locale pe acest calculator - creat de Akulav
 english.DeleteData=Lumen is uninstalled.%n%nAlso delete its data in %1 ?%nThat deletes the downloaded models, chats, projects and settings for good.%n%nNo keeps them: installing Lumen again brings everything back.
-romanian.DeleteData=Lumen a fost dezinstalat.%n%nȘtergi și datele din %1 ?%nAstfel se șterg definitiv modelele descărcate, conversațiile, proiectele și setările.%n%nNu le păstrează: la o nouă instalare, Lumen le regăsește.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

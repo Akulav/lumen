@@ -7,6 +7,37 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-11-30
+
+### Added
+- **Several MCP servers without editing JSON**: Settings → Web & tools lists the servers as rows (status, tool count,
+  trusted); "Add server" asks for a name, the command to start it (or its http address) and optional environment
+  variables / headers, with Enabled and Trust switches. "Paste config" adds every server of an `{"mcpServers": …}`
+  block copied from a README. They are still saved in the usual `mcpServers` format.
+- **Secretary assistant**: drafts emails and messages, turns notes into action items, plans the day, prepares
+  agendas and minutes. New installs get it; existing ones add it from Settings → Assistants ("Add a ready-made one").
+- Each assistant can have its own temperature.
+
+### Changed
+- **English only.** The Reply language setting, the Romanian prompts, Romanian Wikipedia searches and the Romanian
+  setup language are gone; replies are in English unless you ask for another language. The starter Translator now
+  translates into English (an edited Translator is kept as it is).
+- Assistants are compact rows that open to edit (no more page of open text boxes).
+- The context meter in the chat header always shows the chat's limit: **AUTO** (the model's window) or e.g. **16k MAX**.
+- The assistant menu marks the current assistant and links to "Manage assistants…".
+
+### Fixed
+- The assistant menu was drawn under the conversation, and clicking an assistant in it could close it without
+  choosing.
+- Text boxes: clicking places the caret where you click; drag, Shift+arrows, double-click (word) and triple-click
+  (line) select; Ctrl+←/→ and Ctrl+Backspace/Delete work by word; the caret no longer re-wraps the text as it moves;
+  one-line fields scroll sideways instead of growing past their box (the sidebar search did); long text in the
+  composer and in Settings scrolls to keep the caret in view; Enter adds a line in multi-line Settings fields; the
+  placeholder of an empty field is no longer cut off.
+- Deleting an assistant could give the ones after it each other's ids (a chat then showed the wrong assistant).
+- The context meter showed "0 / 1" before any model was loaded.
+- Models page: the engine status and "Open folder" sit at the right of their cards again.
+
 ## [0.21.1] - 2026-11-30
 
 ### Fixed

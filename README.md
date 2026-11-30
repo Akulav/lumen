@@ -32,7 +32,7 @@ One file per system. The same file installs Lumen the first time and updates it 
 
 | Platform | File | Notes |
 | :-- | :-- | :-- |
-| 🪟 **Windows 10 / 11** (x64) | [`Lumen-setup.exe`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-setup.exe) | Asks where to install (English / Romanian). No admin rights needed. |
+| 🪟 **Windows 10 / 11** (x64) | [`Lumen-setup.exe`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-setup.exe) | Asks where to install. No admin rights needed. |
 | 🐧 **Linux** (x64) | [`lumen-linux-x64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-linux-x64) | X11 or Wayland desktop, Vulkan-capable graphics driver |
 | 🍎 **macOS** (Apple Silicon) | [`lumen-macos-arm64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-macos-arm64) | macOS 11+ |
 
@@ -69,7 +69,7 @@ Every release also ships `SHA256SUMS.txt` so you can verify your download.
 - **Picks the engine and GPU itself**: CUDA for NVIDIA, Vulkan for AMD / Intel, Metal on Macs; every discrete card is
   used (several cards share the layers and their VRAM adds up), integrated GPUs beside them and software renderers are
   left out, NPUs are detected and shown. Each model gets a "runs on your GPU / GPU + RAM / too big" badge.
-- Live GPU / CPU / VRAM / tokens-per-second telemetry. Replies in English or Romanian.
+- Live GPU / CPU / VRAM / tokens-per-second telemetry.
 
 </td>
 <td width="50%" valign="top">

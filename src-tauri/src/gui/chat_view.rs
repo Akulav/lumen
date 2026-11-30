@@ -119,10 +119,14 @@ impl Lumen {
             let mut m = div()
                 .id("assistant-menu")
                 .occlude()
+                // (a click inside must not reach the window's "close the menu" handler first)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .absolute()
                 .top(px(40.))
-                .left_0()
-                .w(px(280.))
+                .right_0()
+                .w(px(300.))
+                .max_h(px(420.))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .p(px(4.))
@@ -132,20 +136,32 @@ impl Lumen {
                 .border_color(t.line2)
                 .shadow_lg();
             let mut items: Vec<(Option<String>, String, String)> = vec![(None, "Default assistant".into(), "Lumen's own instructions".into())];
-            items.extend(assistants.iter().map(|a| (Some(a.id.clone()), a.name.clone(), a.instructions.chars().take(70).collect())));
+            items.extend(assistants.iter().map(|a| (Some(a.id.clone()), a.name.clone(), widgets::one_line(&a.instructions, 70))));
+            let chosen = o.chat.assistant_id.clone().filter(|id| assistants.iter().any(|a| &a.id == id));
             for (i, (id, name, note)) in items.into_iter().enumerate() {
                 let hover = t.surface3;
                 let cid = chat_id.clone();
+                let on = id == chosen;
                 m = m.child(
                     div()
                         .id(("assistant", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .px(px(10.))
                         .py(px(7.))
                         .rounded(px(7.))
                         .cursor_pointer()
+                        .when(on, |d| d.bg(t.accent_soft))
                         .hover(move |s| s.bg(hover))
-                        .child(div().text_size(px(13.)).child(name))
-                        .child(div().text_size(px(11.5)).text_color(t.text3).child(note))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_size(px(13.)).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(name))
+                                .child(div().text_size(px(11.5)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(note)),
+                        )
+                        .when(on, |d| d.child(icon("check", 14., t.accent)))
                         .on_click(cx.listener(move |me, _, _, cx| {
                             me.assistant_menu = false;
                             match commands::set_chat_assistant(State(&me.st), cid.clone(), id.clone()) {
@@ -160,7 +176,31 @@ impl Lumen {
                         })),
                 );
             }
-            m
+            let hover = t.surface3;
+            m = m.child(div().h(px(1.)).my(px(4.)).bg(t.line)).child(
+                div()
+                    .id("manage-assistants")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .text_color(t.text2)
+                    .hover(move |s| s.bg(hover))
+                    .child(icon("gear", 14., t.text3))
+                    .child("Manage assistants…")
+                    .on_click(cx.listener(|me, _, _, cx| {
+                        me.assistant_menu = false;
+                        me.page = Page::Settings;
+                        me.settings_tab = "assistants";
+                        cx.notify();
+                    })),
+            );
+            // drawn after everything else, so the thread below doesn't paint over it
+            gpui::deferred(m).with_priority(1)
         });
         let meter_color = if frac > 0.85 { t.bad } else if frac > 0.65 { t.warn } else { t.accent };
         div()
@@ -224,7 +264,7 @@ impl Lumen {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.85))
                             .child(icon("user", 14., t.text3))
-                            .child(current)
+                            .child(div().max_w(px(160.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(current))
                             .child(icon("chevron", 12., t.text3))
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|me, _, _, cx| {
@@ -237,7 +277,8 @@ impl Lumen {
             .child(
                 div()
                     .id("ctx-meter")
-                    .w(px(120.))
+                    .w(px(160.))
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
@@ -270,7 +311,34 @@ impl Lumen {
                         }
                         cx.notify();
                     }))
-                    .child(div().flex().justify_between().text_size(px(11.)).text_color(t.text3).child("Context").child(format!("{} / {}", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64))))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(11.))
+                            .text_color(t.text3)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child("Context")
+                                    // the chat's limit, always visible: Auto (the model's window) or a fixed cap
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .rounded(px(4.))
+                                            .bg(if limit == 0 { t.accent_soft } else { t.surface3 })
+                                            .text_color(if limit == 0 { t.accent } else { t.text2 })
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(if limit == 0 { "AUTO".to_string() } else { format!("{}k MAX", limit / 1024) }),
+                                    ),
+                            )
+                            // (before any model was loaded the window's size isn't known yet)
+                            .child(if o.budget <= 1 { "no model yet".to_string() } else { format!("{} / {}", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64)) }),
+                    )
                     .child(widgets::bar(t, frac, meter_color)),
             )
             .child(
@@ -444,7 +512,7 @@ impl Lumen {
                     .bg(t.surface)
                     .border_1()
                     .border_color(t.brand_a)
-                    .child(ed.min_h(px(60.)))
+                    .child(ed.min_h(px(60.)).max_h(px(320.)).line_height(px(22.)))
                     .child(
                         div()
                             .flex()
@@ -827,7 +895,7 @@ impl Lumen {
                             )
                     })))
                 })
-                .child(div().id("composer-scroll").max_h(px(220.)).overflow_y_scroll().px(px(4.)).child(self.composer.render("composer", t, window).min_h(px(44.)).line_height(px(22.))))
+                .child(self.composer.render("composer", t, window).min_h(px(44.)).max_h(px(220.)).px(px(4.)).line_height(px(22.)))
                 .child(
                     div()
                         .flex()

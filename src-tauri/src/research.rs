@@ -47,7 +47,6 @@ fn domain(url: &str) -> String {
 /// Planning/reflection use JSON-schema constrained output so even small models return valid JSON.
 pub async fn run(app: &AppHandle, chat_id: &str, question: &str, think: bool, cancel: &AtomicBool) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
-    let reply_lang = state.settings.read().reply_lang.clone();
     let date = today();
     let ev = state.db.add_message(chat_id, "event", "", "", &json!({"kind": "research", "state": "running", "steps": [], "sources": [], "progress": 0.02}))?;
     emit(app, chat_id, "message", json!({"message": ev}));
@@ -72,23 +71,21 @@ pub async fn run(app: &AppHandle, chat_id: &str, question: &str, think: bool, ca
         "type": "object",
         "properties": {
             "objective": {"type": "string"},
-            "language": {"type": "string", "enum": ["en", "ro"]},
             "subquestions": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6},
             "queries": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 7}
         },
-        "required": ["objective", "language", "subquestions", "queries"]
+        "required": ["objective", "subquestions", "queries"]
     });
     let user_in = if history.is_empty() { question.to_string() } else { format!("Recent conversation:\n{history}\n\nResearch request: {question}") };
     let plan_txt = llm::complete(
         &state,
-        json!([{"role": "system", "content": prompts::research_plan(&reply_lang, &date)}, {"role": "user", "content": user_in}]),
+        json!([{"role": "system", "content": prompts::research_plan(&date)}, {"role": "user", "content": user_in}]),
         900,
         Some(plan_schema),
     )
     .await?;
     let plan: Value = serde_json::from_str(&plan_txt).map_err(|_| anyhow!("research planner returned invalid JSON"))?;
     let objective = plan["objective"].as_str().unwrap_or(question).to_string();
-    let lang = plan["language"].as_str().unwrap_or("en").to_string();
     let subq: Vec<String> = plan["subquestions"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
     let mut queries: Vec<String> = plan["queries"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
     card.meta["objective"] = json!(objective);
@@ -237,7 +234,7 @@ pub async fn run(app: &AppHandle, chat_id: &str, question: &str, think: bool, ca
     );
     let mut body = gen_params(&state, think);
     body["messages"] = json!([
-        {"role": "system", "content": prompts::research_write(&lang, &date)},
+        {"role": "system", "content": prompts::research_write(&date)},
         {"role": "user", "content": input}
     ]);
     let src_meta: Vec<Value> = sources.iter().enumerate().map(|(i, s)| json!({"n": i + 1, "title": s.title, "url": s.url})).collect();
