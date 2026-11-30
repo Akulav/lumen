@@ -112,7 +112,13 @@ impl Db {
         )?;
         // 0.19: chats remember their assistant
         if !c.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name='assistant_id'")?.exists([])? {
-            c.execute("ALTER TABLE chats ADD COLUMN assistant_id TEXT", [])?;
+            match c.execute("ALTER TABLE chats ADD COLUMN assistant_id TEXT", []) {
+                // another connection added it between the check and here (two opens at once: tests in parallel)
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                r => {
+                    r?;
+                }
+            }
         }
         // progress cards left "running" by a previous session were interrupted
         c.execute(

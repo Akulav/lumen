@@ -7,6 +7,12 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-11-30
+
+### Fixed
+- Opening the chat database twice at the same moment could fail with "duplicate column name: assistant_id" (seen
+  when the tests ran in parallel on Windows); adding that column is now safe when another start got there first.
+
 ## [0.21.0] - 2026-11-30
 
 ### Changed
