@@ -7,6 +7,19 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-11-30
+
+### Added
+- **Send while it works**, like Claude: a message sent while the model is replying is queued (shown faded under the
+  reply) and reaches the model at its next step, or starts the next turn as soon as the reply ends. Stop drops the
+  queue.
+
+### Fixed
+- After an image was made, the chat model stayed unloaded until the next message (it looked as if every model had
+  unloaded); it now loads back right away, in the background.
+- A message sent while the model was loading (or unloaded) vanished until the model was ready; it now shows at once,
+  with "Loading the chat model…" under it.
+
 ## [0.23.1] - 2026-11-30
 
 ### Fixed

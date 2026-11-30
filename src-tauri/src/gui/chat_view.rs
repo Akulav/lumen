@@ -27,8 +27,9 @@ impl Lumen {
             self.new_chat(None, window, cx);
         }
         let Some(o) = self.open.as_ref() else { return };
-        if o.busy {
-            self.toast("Wait for the reply to finish (or stop it) first.", true);
+        // (while it answers, the message is queued: the model reads it at its next step)
+        if o.busy && self.research {
+            self.toast("Deep research starts with a new message: wait for the reply (or stop it) first.", true);
             return;
         }
         if self.info.state != "ready" && self.info.state != "starting" && self.info.model.is_none() && self.st.settings.read().last_model.is_none() {
@@ -473,6 +474,22 @@ impl Lumen {
         } else if busy {
             items.push(self.render_live(&Live::default()).into_any_element());
         }
+        // messages sent while it works, until the model takes them
+        let queued = self.open.as_ref().map(|o| o.queued.clone()).unwrap_or_default();
+        if !queued.is_empty() {
+            let t = self.theme;
+            items.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(6.))
+                    .children(queued.into_iter().map(|q| div().max_w(px(reading_width(window) * 0.8)).px(px(16.)).py(px(10.)).rounded(px(16.)).bg(t.user_bubble).opacity(0.6).text_size(px(14.5)).line_height(px(22.)).child(q)))
+                    .child(div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text3).child(icon("clock", 12., t.text3)).child("Queued: the model reads it at its next step"))
+                    .into_any_element(),
+            );
+        }
         let scroll = self.chat_scroll.clone();
         let col_w = reading_width(window);
         div()
@@ -847,7 +864,7 @@ impl Lumen {
                 )
             })
             .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live")))
-            .when(waiting, |d| d.child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.text3).child(widgets::dot(t.glow, 8.)).child("Working…")))
+            .when(waiting, |d| d.child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.text3).child(widgets::dot(t.glow, 8.)).child(self.notice.clone().unwrap_or_else(|| "Working…".to_string()))))
             .when(l.tps > 0.0, |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("{:.1} tok/s · {} tokens", l.tps, l.tokens))))
     }
 
@@ -966,18 +983,24 @@ impl Lumen {
                             cx.notify();
                         })))
                         .child(div().flex_1())
-                        .child(if busy {
-                            widgets::icon_button("stop", "stop", "Stop", Kind::Secondary, true, t)
-                                .tooltip(widgets::tip(vec!["Stop the reply".into(), "Esc".into()], t.dark))
-                                .on_click(cx.listener(|me, _, _, cx| {
-                                    if let Some(o) = &me.open {
-                                        commands::stop_generation(State(&me.st), o.chat.id.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                        } else {
+                        .when(busy, |d| {
+                            d.child(
+                                widgets::icon_button("stop", "stop", "Stop", Kind::Secondary, true, t)
+                                    .tooltip(widgets::tip(vec!["Stop the reply".into(), "Esc (also drops queued messages)".into()], t.dark))
+                                    .on_click(cx.listener(|me, _, _, cx| {
+                                        if let Some(o) = &me.open {
+                                            commands::stop_generation(State(&me.st), o.chat.id.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child({
+                            // while it answers, Send queues the message: the model reads it at its next step
                             let can = !self.composer.text.trim().is_empty() || !self.attachments.is_empty();
-                            widgets::icon_button("send", "send", "Send", Kind::Primary, can, t).on_click(cx.listener(|me, _, window, cx| me.send(window, cx)))
+                            widgets::icon_button("send", "send", if busy { "Queue" } else { "Send" }, if busy { Kind::Secondary } else { Kind::Primary }, can, t)
+                                .when(busy, |d| d.tooltip(widgets::tip(vec!["Send while it works".into(), "The model reads it at its next step, or right after this reply".into()], t.dark)))
+                                .on_click(cx.listener(|me, _, window, cx| me.send(window, cx)))
                         }),
                 ),
         )

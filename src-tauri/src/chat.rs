@@ -321,35 +321,131 @@ pub fn stop_all(state: &AppState) {
     }
 }
 
-/// Full user turn: auto-retrieval (projects), pre-emptive compression if the message would not fit,
-/// store the user message, run the assistant (normal tool loop or deep research), then title +
-/// post-turn compression. Progress reaches the UI only through `chat-event`s.
-pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
-    let state = app.state::<Arc<AppState>>().inner().clone();
-    // an unloaded model (idle, by hand, or stepped aside for an image) comes back with the next message
-    if state.llm_url().is_none() && !state.generations.lock().contains_key(&opts.chat_id) {
+/// A message sent while the chat was answering: it reaches the model at its next step (`run_turn` takes it
+/// between tool rounds) or starts the next turn when the reply ends.
+pub struct Queued {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+/// Tells the window which messages wait in a chat's queue (shown under the reply until the model takes them).
+fn emit_queue(app: &AppHandle, state: &AppState, chat_id: &str) {
+    let texts: Vec<String> = state.queued.lock().get(chat_id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default();
+    emit(app, chat_id, "queue", json!({"messages": texts}));
+}
+
+/// Takes the messages queued for a chat and stores them as user messages (the model sees them in its next
+/// request). Returns how many there were.
+async fn take_queued(app: &AppHandle, state: &AppState, chat_id: &str, project: Option<&Project>) -> Result<usize> {
+    let q = state.queued.lock().remove(chat_id).unwrap_or_default();
+    let n = q.len();
+    for m in q {
+        store_user(app, state, chat_id, project, &m.text, &m.attachments, None, false).await?;
+    }
+    if n > 0 {
+        emit_queue(app, state, chat_id);
+    }
+    Ok(n)
+}
+
+/// Brings the chat model back when none is loaded (idle unload, unloaded by hand, stepped aside for an image), or
+/// waits for one that is loading. The user's message is already in the chat while this runs.
+async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str) -> Result<()> {
+    if state.llm_url().is_some() {
+        return Ok(());
+    }
+    let loading = || matches!(state.info.read().state.as_str(), "starting" | "runtime");
+    if !loading() {
         let last = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists());
-        let busy = matches!(state.info.read().state.as_str(), "starting" | "runtime");
-        if let (Some(m), false) = (last, busy) {
-            emit(&app, &opts.chat_id, "notice", json!({"key": "reloading"}));
-            if let Err(e) = crate::server::start_llm(&app, &m).await {
-                emit(&app, &opts.chat_id, "error", json!({"error": format!("The model could not be loaded again: {e}")}));
-                return Err(e);
+        let m = last.ok_or_else(|| anyhow!("No model is loaded yet. Open Models and load one."))?;
+        emit(app, chat_id, "notice", json!({"key": "reloading"}));
+        crate::server::start_llm(app, &m).await.map_err(|e| anyhow!("The model could not be loaded: {e}"))?;
+    } else {
+        emit(app, chat_id, "notice", json!({"key": "waitingForModel"}));
+        for _ in 0..2400 {
+            if state.llm_url().is_some() || !loading() {
+                break;
             }
-        } else if busy {
-            // (loading already: wait for it)
-            for _ in 0..1200 {
-                if state.llm_url().is_some() || !matches!(state.info.read().state.as_str(), "starting" | "runtime") {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    if state.llm_url().is_none() {
+        return Err(anyhow!("The model did not load: {}", state.info.read().message));
+    }
+    Ok(())
+}
+
+/// Stores one user message (attachments, project retrieval, research flag) and shows it; names a new chat
+/// from it. Returns the text the model will get (for the context estimate).
+#[allow(clippy::too_many_arguments)]
+async fn store_user(app: &AppHandle, state: &AppState, chat_id: &str, project: Option<&Project>, text: &str, attachments: &[Attachment], keep: Option<&Value>, research: bool) -> Result<String> {
+    // attachments: the ones carried over from the message being regenerated / edited, plus new ones
+    let mut meta = json!({});
+    if let Some(k) = keep {
+        for key in ["images", "files", "attached"] {
+            if !k[key].is_null() {
+                meta[key] = k[key].clone();
             }
         }
     }
-    let start = (|| {
-        if state.llm_url().is_none() {
-            return Err(anyhow!("No model is loaded yet. Open Models and load one."));
+    take_attachments(state, attachments, &mut meta)?;
+    let full = format!("{}{}", text, meta["attached"].as_str().unwrap_or(""));
+    if meta["attached"].is_string() {
+        meta["prompt_content"] = json!(full);
+    }
+    // auto-retrieval for project chats
+    if let Some(p) = project {
+        if let Ok(hits) = crate::rag::search(app, &p.id, text, 6).await {
+            if !hits.is_empty() {
+                let mut ctx = String::new();
+                for h in &hits {
+                    let t: String = h.text.chars().take(1800).collect();
+                    ctx.push_str(&format!("\n--- {}:{}-{} ---\n{}\n", h.path, h.line_start, h.line_end, t));
+                }
+                meta["prompt_content"] = json!(format!("{}\n\n<retrieved_context note=\"auto-retrieved excerpts from the project, may be partial\">{}</retrieved_context>", full, ctx));
+                meta["retrieved"] = json!(hits.iter().map(|h| json!({"path": h.path, "lines": format!("{}-{}", h.line_start, h.line_end)})).collect::<Vec<_>>());
+            }
         }
+    }
+    if research {
+        meta["research"] = json!(true);
+    }
+    let user = state.db.add_message(chat_id, "user", text, "", &meta)?;
+    emit(app, chat_id, "message", json!({"message": user}));
+    // a name right away; the model's title replaces it when the reply is done
+    if let Some(c) = state.db.chat(chat_id)? {
+        if DEFAULT_TITLES.contains(&c.title.as_str()) {
+            if let Some(t) = quick_title(text) {
+                state.db.rename_chat(chat_id, &t)?;
+                state.provisional_titles.lock().insert(chat_id.to_string());
+                emit(app, chat_id, "title", json!({"title": t}));
+            }
+        }
+    }
+    Ok(meta["prompt_content"].as_str().unwrap_or(text).to_string())
+}
+
+/// Full user turn: store and show the message at once, load the model if it isn't (the message stays in view
+/// meanwhile), compress first if it would not fit, run the assistant (tool loop or deep research), then title +
+/// post-turn compression. A message sent while the chat is answering is queued instead: the model takes it at
+/// its next step, or it starts the next turn. Progress reaches the UI only through `chat-event`s.
+pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    // busy: queue it (checked under the same lock that ends a turn, so a message can't slip between)
+    {
+        let g = state.generations.lock();
+        if g.contains_key(&opts.chat_id) {
+            if opts.research || opts.keep.is_some() {
+                drop(g);
+                return report(&app, &opts.chat_id, Err(anyhow!("This chat is still answering. Wait for the reply or stop it first.")));
+            }
+            state.queued.lock().entry(opts.chat_id.clone()).or_default().push(Queued { text: opts.text.clone(), attachments: opts.attachments.clone() });
+            drop(g);
+            emit_queue(&app, &state, &opts.chat_id);
+            return Ok(());
+        }
+    }
+    let start = (|| {
         let chat = state.db.chat(&opts.chat_id)?.ok_or_else(|| anyhow!("chat not found"))?;
         let project = state.db.chat_project(&chat)?;
         let cancel = register_cancel(&state, &chat.id)?;
@@ -358,84 +454,72 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
     let (chat, project, cancel) = report(&app, &opts.chat_id, start)?;
     emit(&app, &chat.id, "busy", json!({"busy": true}));
 
-    let result = async {
-        // attachments: the ones carried over from the message being regenerated / edited, plus new ones
-        let mut meta = json!({});
-        if let Some(k) = &opts.keep {
-            for key in ["images", "files", "attached"] {
-                if !k[key].is_null() {
-                    meta[key] = k[key].clone();
+    let mut first = Some(opts);
+    let result = loop {
+        let turn = async {
+            let research = first.as_ref().is_some_and(|o| o.research);
+            let (think, web) = first.as_ref().map(|o| (o.think, o.web)).unwrap_or((state.settings.read().thinking, false));
+            // the message (or the queued ones) first: it shows at once, also while the model loads
+            let incoming = match first.take() {
+                Some(o) => {
+                    let p = store_user(&app, &state, &chat.id, project.as_ref(), &o.text, &o.attachments, o.keep.as_ref(), o.research).await?;
+                    Some((o.text, p))
                 }
-            }
-        }
-        take_attachments(&state, &opts.attachments, &mut meta)?;
-        let text = format!("{}{}", opts.text, meta["attached"].as_str().unwrap_or(""));
-        if meta["attached"].is_string() {
-            meta["prompt_content"] = json!(text);
-        }
-        // auto-retrieval for project chats
-        if let Some(p) = &project {
-            if let Ok(hits) = crate::rag::search(&app, &p.id, &opts.text, 6).await {
-                if !hits.is_empty() {
-                    let mut ctx = String::new();
-                    for h in &hits {
-                        let t: String = h.text.chars().take(1800).collect();
-                        ctx.push_str(&format!("\n--- {}:{}-{} ---\n{}\n", h.path, h.line_start, h.line_end, t));
-                    }
-                    meta["prompt_content"] = json!(format!("{}\n\n<retrieved_context note=\"auto-retrieved excerpts from the project, may be partial\">{}</retrieved_context>", text, ctx));
-                    meta["retrieved"] = json!(hits.iter().map(|h| json!({"path": h.path, "lines": format!("{}-{}", h.line_start, h.line_end)})).collect::<Vec<_>>());
+                None => {
+                    take_queued(&app, &state, &chat.id, project.as_ref()).await?;
+                    None
                 }
-            }
-        }
-        if opts.research {
-            meta["research"] = json!(true);
-        }
-        // compress first if the new message would not fit comfortably
-        let fresh = state.db.chat(&chat.id)?.unwrap_or(chat.clone());
-        let incoming = llm::estimate_tokens(meta["prompt_content"].as_str().unwrap_or(&opts.text));
-        // 0.8, not 0.9: the estimate can be ~10% low, and the reply needs room too
-        if fresh.ctx_used + incoming > (budget(&state, &fresh) as f32 * 0.8) as u32 {
-            let _ = compress(&app, &chat.id, &cancel).await;
-        }
-        let user = state.db.add_message(&chat.id, "user", &opts.text, "", &meta)?;
-        emit(&app, &chat.id, "message", json!({"message": user}));
-        // a name right away (long project turns used to leave "New chat" until the very end, or for
-        // good when the turn was stopped); the model's title replaces it when the reply is done
-        if DEFAULT_TITLES.contains(&fresh.title.as_str()) {
-            if let Some(t) = quick_title(&opts.text) {
-                state.db.rename_chat(&chat.id, &t)?;
-                state.provisional_titles.lock().insert(chat.id.clone());
-                emit(&app, &chat.id, "title", json!({"title": t}));
-            }
-        }
-
-        if opts.research {
-            crate::research::run(&app, &chat.id, &opts.text, opts.think, &cancel).await?;
-        } else {
-            run_turn(&app, &chat.id, project.as_ref(), opts.think, opts.web, &cancel).await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-
-    if let Err(e) = &result {
-        emit(&app, &chat.id, "error", json!({"error": e.to_string()}));
-    }
-    // follow-ups: title + compression (only if not cancelled)
-    if !cancel.load(Ordering::Relaxed) {
-        if let Ok(Some(c)) = state.db.chat(&chat.id) {
-            let provisional = state.provisional_titles.lock().remove(&chat.id);
-            if provisional || DEFAULT_TITLES.contains(&c.title.as_str()) {
-                let _ = make_title(&app, &c).await;
-            }
-            let c = state.db.chat(&chat.id)?.unwrap_or(c);
-            let compress_at = state.settings.read().compress_at;
-            if c.ctx_used as f32 > budget(&state, &c) as f32 * compress_at {
+            };
+            ensure_model(&app, &state, &chat.id).await?;
+            // compress older turns first if the new message would not fit comfortably (0.8: the estimate can be
+            // ~10% low, and the reply needs room too)
+            let fresh = state.db.chat(&chat.id)?.unwrap_or(chat.clone());
+            if fresh.ctx_used as f32 > budget(&state, &fresh) as f32 * 0.8 {
                 let _ = compress(&app, &chat.id, &cancel).await;
             }
+            match incoming {
+                Some((text, _)) if research => crate::research::run(&app, &chat.id, &text, think, &cancel).await?,
+                _ => run_turn(&app, &chat.id, project.as_ref(), think, web, &cancel).await?,
+            }
+            Ok::<(), anyhow::Error>(())
         }
-    }
-    state.generations.lock().remove(&chat.id);
+        .await;
+        if let Err(e) = &turn {
+            emit(&app, &chat.id, "error", json!({"error": e.to_string()}));
+        }
+        // follow-ups: title + compression (only if not cancelled)
+        if !cancel.load(Ordering::Relaxed) {
+            if let Ok(Some(c)) = state.db.chat(&chat.id) {
+                let provisional = state.provisional_titles.lock().remove(&chat.id);
+                if provisional || DEFAULT_TITLES.contains(&c.title.as_str()) {
+                    let _ = make_title(&app, &c).await;
+                }
+                let c = state.db.chat(&chat.id)?.unwrap_or(c);
+                let compress_at = state.settings.read().compress_at;
+                if c.ctx_used as f32 > budget(&state, &c) as f32 * compress_at {
+                    let _ = compress(&app, &chat.id, &cancel).await;
+                }
+            }
+        }
+        // messages queued meanwhile start the next turn; otherwise the chat is free again (both under the
+        // generations lock, so nothing queued in between is lost). A stop drops the queue.
+        let more = {
+            let mut g = state.generations.lock();
+            let stopped = cancel.load(Ordering::Relaxed) || turn.is_err();
+            let waiting = state.queued.lock().get(&chat.id).is_some_and(|q| !q.is_empty());
+            if waiting && !stopped {
+                true
+            } else {
+                g.remove(&chat.id);
+                state.queued.lock().remove(&chat.id);
+                false
+            }
+        };
+        if !more {
+            break turn;
+        }
+    };
+    emit_queue(&app, &state, &chat.id);
     state.live.lock().remove(&chat.id);
     state.provisional_titles.lock().remove(&chat.id);
     emit(&app, &chat.id, "busy", json!({"busy": false}));
@@ -717,6 +801,10 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
     let mut answered = false;
     let mut image_done = false;
     for round in 0..MAX_ROUNDS {
+        // what the user sent while the model was working reaches it now, between steps (like Claude)
+        if round > 0 {
+            take_queued(app, &state, chat_id, project).await?;
+        }
         let _ = fit_context(&state, chat_id, project, web, &defs, (0.72, 0.5, 4))?;
         let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
         let messages = build_messages(&state, &chat, project, web)?;

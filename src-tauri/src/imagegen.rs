@@ -643,6 +643,18 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
     let result = run_job(&state, app, chat_id, call_id, &base, &mut child, &model, &loras, &req, (w, h), &qual, turbo, cancel).await;
     let _ = child.start_kill();
     let _ = child.wait().await;
+    // the chat model stepped aside for the image: bring it back now (in the background, so the picture shows
+    // at once), instead of leaving nothing loaded until the next message
+    if unloaded {
+        if let Some(m) = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists()) {
+            let app = app.clone();
+            crate::host::async_runtime::spawn(async move {
+                if let Err(e) = crate::server::start_llm(&app, &m).await {
+                    app.state::<Arc<AppState>>().log(format!("[images] reloading the chat model failed: {e}"));
+                }
+            });
+        }
+    }
     let (png, seed, elapsed, prompt, negative) = result?;
 
     let file = format!("{}.png", crate::state::new_id());

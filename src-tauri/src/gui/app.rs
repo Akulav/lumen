@@ -35,6 +35,8 @@ pub struct OpenChat {
     pub messages: Vec<Message>,
     pub budget: u32,
     pub busy: bool,
+    /// messages sent while it was answering, waiting for the model's next step (chat::send queue)
+    pub queued: Vec<String>,
 }
 
 /// The reply being streamed (or the tool running between two replies).
@@ -317,7 +319,7 @@ impl Lumen {
             tps: l.get("tps").and_then(Value::as_f64).unwrap_or(0.0),
             tool: l.get("tool").filter(|t| !t.is_null()).cloned(),
         });
-        self.open = Some(OpenChat { chat, messages, budget: v["budget"].as_u64().unwrap_or(0) as u32, busy: v["busy"].as_bool().unwrap_or(false) });
+        self.open = Some(OpenChat { chat, messages, budget: v["budget"].as_u64().unwrap_or(0) as u32, busy: v["busy"].as_bool().unwrap_or(false), queued: self.st.queued.lock().get(id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default() });
         self.confirm = None;
         self.notice = None;
         self.renaming = None;
@@ -462,7 +464,12 @@ impl Lumen {
                 if !open.busy {
                     self.live = None;
                     self.confirm = None;
+                    self.notice = None;
                 }
+            }
+            "queue" => {
+                open.queued = p["messages"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                self.stick_bottom = true;
             }
             "message" => {
                 if let Ok(m) = serde_json::from_value::<Message>(p["message"].clone()) {
@@ -485,7 +492,10 @@ impl Lumen {
                     x.meta = p["message"]["meta"].clone();
                 }
             }
-            "assistant_start" => self.live = Some(Live::default()),
+            "assistant_start" => {
+                self.live = Some(Live::default());
+                self.notice = None;
+            }
             "delta" => {
                 let l = self.live.get_or_insert_with(Live::default);
                 l.tool = None;
@@ -537,7 +547,8 @@ impl Lumen {
                 self.notice = Some(match p["key"].as_str().unwrap_or_default() {
                     "serverRestarting" => "The model server stopped; restarting it and trying again…".to_string(),
                     "answerNow" => "Out of tool rounds: asking the model for its answer now.".to_string(),
-                    "reloading" => "Loading the chat model again…".to_string(),
+                    "reloading" => "Loading the chat model…".to_string(),
+                    "waitingForModel" => "Waiting for the model to finish loading…".to_string(),
                     k => k.to_string(),
                 });
             }

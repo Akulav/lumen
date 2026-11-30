@@ -312,6 +312,8 @@ pub struct AppState {
     pub info: RwLock<LlmInfo>,
     pub downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub generations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Messages sent while a chat was answering (chat::send): taken at the model's next step or next turn.
+    pub queued: Mutex<HashMap<String, Vec<crate::chat::Queued>>>,
     /// What a running reply has produced so far, per chat: a chat opened mid-reply shows it live.
     pub live: Mutex<HashMap<String, LiveReply>>,
     /// Chats named from their first message, waiting for the model's title after the reply.
@@ -366,6 +368,7 @@ impl AppState {
             info: RwLock::new(LlmInfo { state: "stopped".into(), ..Default::default() }),
             downloads: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
+            queued: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             provisional_titles: Mutex::new(Default::default()),
             indexes: Mutex::new(HashMap::new()),
