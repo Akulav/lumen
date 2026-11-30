@@ -7,6 +7,8 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-11-30
+
 ### Added
 - **Image generation.** Ask for a picture in any chat ("draw…", "generate an image of…"). The chat model plans the
   picture and writes the prompt in the style the image model expects, then Lumen makes it, with a live progress card
