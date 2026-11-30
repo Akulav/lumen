@@ -115,7 +115,8 @@ pub struct Lumen {
     // settings
     pub settings: Settings,
     pub fields: HashMap<&'static str, Editor>,
-    pub assistant_edits: Vec<(Editor, Editor)>,
+    pub assistant_edits: Vec<super::settings_page::AssistantEdit>,
+    pub mcp_edits: Vec<super::settings_page::McpEdit>,
     pub mcp: Value,
     pub api_line: String,
     pub settings_dirty: bool,
@@ -199,6 +200,7 @@ impl Lumen {
             page_scroll: ScrollHandle::new(),
             fields: HashMap::new(),
             assistant_edits: Vec::new(),
+            mcp_edits: Vec::new(),
             mcp: commands::mcp_status(State(&st)),
             api_line: commands::api_status(State(&st)),
             settings_dirty: false,
@@ -590,7 +592,38 @@ impl Lumen {
     // Keyboard
     // ------------------------------------------------------------------------------------------
 
+    /// Every text box the window has, for applying mouse presses.
+    fn editors_mut(&mut self) -> Vec<&mut Editor> {
+        let mut v: Vec<&mut Editor> = vec![&mut self.composer, &mut self.search, &mut self.hf_query];
+        if let Some(r) = self.renaming.as_mut() {
+            v.push(r);
+        }
+        if let Some((_, e)) = self.editing.as_mut() {
+            v.push(e);
+        }
+        v.extend(self.fields.values_mut());
+        for a in self.assistant_edits.iter_mut() {
+            v.push(&mut a.name);
+            v.push(&mut a.instructions);
+        }
+        for m in self.mcp_edits.iter_mut() {
+            v.push(&mut m.name);
+            v.push(&mut m.target);
+            v.push(&mut m.env);
+        }
+        v.extend(self.project_edits.iter_mut().map(|(_, e)| e));
+        v
+    }
+
+    /// Applies clicks and drags in text boxes (they arrive between frames).
+    pub fn apply_mouse(&mut self) {
+        for e in self.editors_mut() {
+            e.apply_mouse();
+        }
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_mouse();
         let k = &ev.keystroke;
         let cmd = k.modifiers.control || k.modifiers.platform;
         // global shortcuts
@@ -647,7 +680,12 @@ impl Lumen {
                 }
             }
             if result.is_none() {
-                let editors = self.assistant_edits.iter_mut().flat_map(|(a, b)| [a, b]).chain(self.project_edits.iter_mut().map(|(_, e)| e));
+                let editors = self
+                    .assistant_edits
+                    .iter_mut()
+                    .flat_map(|a| [&mut a.name, &mut a.instructions])
+                    .chain(self.mcp_edits.iter_mut().flat_map(|m| [&mut m.name, &mut m.target, &mut m.env]))
+                    .chain(self.project_edits.iter_mut().map(|(_, e)| e));
                 for e in editors {
                     if e.focus.is_focused(window) {
                         result = Some(e.key(k, paste.clone(), &mut copy));
@@ -845,7 +883,7 @@ impl Lumen {
                     .pb(px(4.))
                     .flex()
                     .gap(px(6.))
-                    .child(div().flex_1().child(self.search.field("search", t, window).h(px(32.))))
+                    .child(div().flex_1().min_w(px(0.)).child(self.search.field("search", t, window).h(px(32.))))
                     .child(
                         widgets::icon_button("open-folder", "folder", "", Kind::Secondary, true, t)
                             .h(px(32.))
@@ -1000,6 +1038,7 @@ pub fn hwnd(window: &Window) -> Option<isize> {
 impl Render for Lumen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        self.apply_mouse();
         let page = match self.page {
             Page::Chat => self.render_chat(window, cx).into_any_element(),
             Page::Models => self.render_models(window, cx).into_any_element(),

@@ -103,11 +103,11 @@ pub fn get_logs(state: S) -> Vec<String> {
 // ---------------- chats ----------------
 
 pub fn create_chat(state: S, project_id: Option<String>, assistant_id: Option<String>) -> R<Value> {
-    let (title, default) = {
+    let title = default_title();
+    let default = {
         let s = state.settings.read();
         // (the default assistant, while it still exists)
-        let default = s.default_assistant.clone().filter(|d| s.assistants.iter().any(|a| &a.id == d));
-        (default_title(&s.ui_lang), default)
+        s.default_assistant.clone().filter(|d| s.assistants.iter().any(|a| &a.id == d))
     };
     let assistant_id = assistant_id.or(default);
     let mut c = state.db.create_chat(project_id.as_deref(), title).map_err(e)?;

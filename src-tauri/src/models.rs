@@ -23,7 +23,6 @@ pub struct CatalogEntry {
     pub moe: bool,
     pub tag: &'static str,
     pub desc_en: &'static str,
-    pub desc_ro: &'static str,
 }
 
 /// Curated models from 4 GB cards (or no GPU at all) up to 24 GB, **best quality first**: the window
@@ -39,7 +38,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Max quality",
             desc_en: "Highest quality. Fits a 20–24 GB card; on 16 GB a few layers spill into system RAM and it gets noticeably slower.",
-            desc_ro: "Cea mai bună calitate. Încape pe o placă de 20–24 GB; pe 16 GB câteva straturi trec în RAM și devine vizibil mai lent.",
         },
         CatalogEntry {
             id: "qwen38-27b-iq4xs",
@@ -49,8 +47,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             size_gb: 13.27,
             moe: false,
             tag: "Best for 16 GB",
-            desc_en: "Top quality that fits fully in a 16 GB card. Strong reasoning, coding, English & Romanian.",
-            desc_ro: "Cea mai bună calitate care încape complet pe o placă de 16 GB. Raționament, cod, engleză și română.",
+            desc_en: "Top quality that fits fully in a 16 GB card. Strong reasoning, coding, multilingual.",
         },
         CatalogEntry {
             id: "qwen38-27b-q3kxl",
@@ -61,7 +58,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Long context",
             desc_en: "Slightly smaller quant – leaves more VRAM for a longer context window.",
-            desc_ro: "Cuantizare puțin mai mică – lasă mai mult VRAM pentru un context mai lung.",
         },
         CatalogEntry {
             id: "qwen36-35b-a3b-q4km",
@@ -72,7 +68,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: true,
             tag: "Fast + RAM offload",
             desc_en: "Better MoE quant; some experts live in system RAM (auto-fitted). Still fast.",
-            desc_ro: "Cuantizare MoE mai bună; o parte din experți stau în RAM (ajustat automat). Tot rapid.",
         },
         CatalogEntry {
             id: "qwen36-35b-a3b-iq3s",
@@ -83,7 +78,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: true,
             tag: "Fastest",
             desc_en: "Mixture-of-experts with only 3B active parameters – very fast on a GPU, and still usable on a CPU with 32 GB of RAM.",
-            desc_ro: "Mixture-of-experts cu doar 3B parametri activi – foarte rapid pe GPU și utilizabil și pe procesor cu 32 GB RAM.",
         },
         CatalogEntry {
             id: "qwen35-9b-q8",
@@ -94,7 +88,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Best for 10–12 GB",
             desc_en: "Near-lossless 9B. Fits a 10–12 GB card with room for a long context.",
-            desc_ro: "9B aproape fără pierderi. Încape pe o placă de 10–12 GB, cu loc pentru context lung.",
         },
         CatalogEntry {
             id: "qwen35-9b-q4km",
@@ -105,7 +98,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Best for 8 GB",
             desc_en: "Small and snappy. Fits an 8 GB card, huge context window, leaves room for games/other apps.",
-            desc_ro: "Mic și rapid. Încape pe o placă de 8 GB, context foarte mare, lasă loc pentru alte aplicații.",
         },
         CatalogEntry {
             id: "qwen35-4b-q4km",
@@ -116,7 +108,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Laptop / no GPU",
             desc_en: "Runs on a 4–6 GB card or on the processor alone at a usable speed. Good for everyday questions.",
-            desc_ro: "Merge pe o placă de 4–6 GB sau doar pe procesor, cu viteză utilizabilă. Bun pentru întrebări de zi cu zi.",
         },
         CatalogEntry {
             id: "qwen35-2b-q4km",
@@ -127,7 +118,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
             moe: false,
             tag: "Tiny",
             desc_en: "For older PCs (a 2–4 GB card or about 6 GB of RAM). Fast anywhere, but noticeably less capable.",
-            desc_ro: "Pentru PC-uri mai vechi (placă de 2–4 GB sau cam 6 GB RAM). Rapid oriunde, dar vizibil mai puțin capabil.",
         },
     ]
 }

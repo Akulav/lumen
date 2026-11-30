@@ -76,11 +76,8 @@ pub fn chat_assistant(state: &AppState, chat: &Chat) -> Option<crate::state::Ass
 }
 
 pub fn system_prompt(state: &AppState, chat: &Chat, project: Option<&Project>, web: bool) -> String {
-    let (lang, custom) = {
-        let s = state.settings.read();
-        (s.reply_lang.clone(), s.custom_instructions.clone())
-    };
-    let mut sys = prompts::base(&lang, &today());
+    let custom = state.settings.read().custom_instructions.clone();
+    let mut sys = prompts::base(&today());
     sys.push_str(&prompts::custom_instructions(&custom));
     if let Some(a) = chat_assistant(state, chat) {
         sys.push_str(&prompts::assistant(&a.name, &a.instructions));

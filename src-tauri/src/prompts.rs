@@ -1,14 +1,9 @@
 //! All system prompts in one place.
 
-pub fn lang_rule(reply_lang: &str) -> &'static str {
-    match reply_lang {
-        "ro" => "Always answer in Romanian (limba română, with correct diacritics: ă â î ș ț), even if the user writes in another language, unless explicitly asked otherwise.",
-        "en" => "Always answer in English unless the user explicitly asks for another language.",
-        _ => "Answer in the language the user writes in. You are fully fluent in English and Romanian; when writing Romanian use correct diacritics (ă â î ș ț) and natural phrasing, not literal translations.",
-    }
-}
+/// Lumen is English-only (Romanian support went in 0.22).
+pub const LANG_RULE: &str = "Always answer in English unless the user explicitly asks for another language.";
 
-pub fn base(reply_lang: &str, date: &str) -> String {
+pub fn base(date: &str) -> String {
     format!(
         r#"You are Lumen, a helpful, precise and friendly AI assistant running fully locally on the user's PC.
 Current date: {date}.
@@ -22,7 +17,7 @@ Current date: {date}.
 - Use LaTeX only when math genuinely helps.
 - Never invent facts, citations, file contents or URLs. If you are unsure, say so.
 - For code: give complete, runnable snippets; explain non-obvious parts briefly."#,
-        lang = lang_rule(reply_lang)
+        lang = LANG_RULE
     )
 }
 
@@ -146,7 +141,7 @@ pub const TITLE: &str = "Write a short, specific title (2-6 words) for this conv
 
 // ----------------------------- deep research -----------------------------
 
-pub fn research_plan(reply_lang: &str, date: &str) -> String {
+pub fn research_plan(date: &str) -> String {
     format!(
         r#"You are the planning module of a deep-research agent. Today is {date}.
 Given the user's research request, produce a research plan as JSON.
@@ -154,13 +149,7 @@ Given the user's research request, produce a research plan as JSON.
 Guidelines:
 - First restate the core question precisely ("objective").
 - Break it into 3-5 sub-questions that together fully answer it.
-- Write 4-7 diverse web search queries: mix broad and specific queries, include the current year when recency matters, use English queries for international/technical topics and Romanian queries for topics about Romania or Romanian sources (you may use both).
-- "language" is the language the final report must be written in: {lang_hint}"#,
-        lang_hint = match reply_lang {
-            "ro" => "\"ro\".",
-            "en" => "\"en\".",
-            _ => "\"ro\" if the user wrote in Romanian, otherwise \"en\".",
-        }
+- Write 4-7 diverse web search queries: mix broad and specific queries, include the current year when recency matters."#
     )
 }
 
@@ -174,12 +163,8 @@ Respond as JSON."#
     )
 }
 
-pub fn research_write(lang: &str, date: &str) -> String {
-    let lang_line = if lang == "ro" {
-        "Write the entire report in Romanian, with correct diacritics (ă â î ș ț)."
-    } else {
-        "Write the entire report in English."
-    };
+pub fn research_write(date: &str) -> String {
+    let lang_line = "Write the entire report in English.";
     format!(
         r#"You are an expert research analyst. Today is {date}. Write a deep-research report that answers the user's request using ONLY the numbered source notes provided.
 {lang_line}

@@ -57,11 +57,10 @@ The owner wants every change to ship as a release. For **every** change set (fea
   upload-artifact, download-artifact, softprops/action-gh-release.
 
 ## Install & update
-- **Windows**: `src-tauri/installer/lumen.iss` (Inno Setup 6, per user, EN + RO via `Romanian.isl` which overrides
-  only the visible texts on top of `Default.isl`; wizard pictures from `scripts\installer-images.ps1`). Default folder
+- **Windows**: `src-tauri/installer/lumen.iss` (Inno Setup 6, per user, English only since 0.22; wizard pictures from `scripts\installer-images.ps1`). Default folder
   `%LOCALAPPDATA%\Lumen`; `PrepareToInstall` silently uninstalls the previous version (the old NSIS setup of
   Lumen ≤ 0.8 is no longer taken over since 0.16). Uninstall asks before deleting `LumenData` (never when silent). Never change the AppId GUID.
-  `.iss`/`.isl` are UTF-8 **with BOM** (Inno needs it for ă/ș/ț). Test builds use `/DName=… /DGuid=…`
+  `.iss` is UTF-8 **with BOM** (keep it: Inno reads it that way). Test builds use `/DName=… /DGuid=…`
   so a test install never touches the real one; the uninstaller may be `unins001.exe` after an update – read
   `UninstallString` from the registry.
 - **Linux** (`install.rs`): the downloaded program asks for an install folder (zenity/kdialog; `--install-dir`;
@@ -117,7 +116,7 @@ scripts/bump-version.ps1     version bump; release.ps1 pre-release checks + push
 scripts/installer-images.ps1 setup wizard pictures
 .github/workflows/           ci.yml (3-OS checks), release.yml (tests → 3 builds → tag + release)
 src-tauri/assets/            icons/*.svg (UI line icons), fonts/ (Inter, Linux/macOS), logo.png – embedded in the exe
-src-tauri/installer/         lumen.iss, Romanian.isl, wizard-*.bmp (Windows setup); Info.plist (macOS app)
+src-tauri/installer/         lumen.iss, wizard-*.bmp (Windows setup); Info.plist (macOS app)
 src-tauri/src/
   main.rs       start-up (runtime, hardware, the optional model load), the window, shutdown of child processes
   host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
@@ -143,7 +142,7 @@ src-tauri/src/
   rag.rs        chunking, BM25 (diacritics-folded, camelCase split), embeddings, RRF fusion, incremental index
   research.rs   deep research: plan → search → read → reflect (≤3 rounds) → cited report
   web.rs        search via APIs (DuckDuckGo instant answers + Wikipedia, Brave, Tavily, SearXNG), page extraction
-  extract.rs    text from code/text/PDF/DOCX; prompts.rs every system prompt (EN/RO language rules)
+  extract.rs    text from code/text/PDF/DOCX; prompts.rs every system prompt
   metrics.rs    1 s sampler: RAM, VRAM, GPU/CPU load, llama-server /metrics → `metrics`; idle unload; crash check
   updater.rs    update check (Lumen + llama.cpp), SHA256-verified install per OS, relaunch, cleanup
   install.rs    Linux / macOS self-install (menu entry / Lumen.app), --here, --uninstall (not on Windows)
@@ -209,8 +208,8 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   crash (`recover` would otherwise restart the model the user just unloaded).
 - Idle auto-unload (`settings.idle_unload_min`, metrics.rs `check_idle`): anything using the chat model registers in
   `state.generations` or calls `state.touch()`.
-- The window's text is English (the Romanian UI strings went with the web UI in 0.20; replies can still be Romanian:
-  Settings → Reply language). Keep new strings short and in the `gui/` file that shows them.
+- English only (since 0.22: no Romanian UI, prompts, reply-language setting or setup language; `Settings::upgrade`
+  replaces the old Romanian starter Translator). Keep new strings short and in the `gui/` file that shows them.
 - Branding: "Made by Akulav" in the sidebar, welcome screen, About, exe/setup version info (build.rs), macOS plist.
 - Design: `gui/theme.rs` = AutoNode tokens (`--bg #f4f6fa / #0a0c11`, accent `#2d6fe8`, brand gradient `#3a8dff → #5e5ce6`),
   light and dark follow the system; Lumen's own touch is the warm `glow` colour for reasoning. `theme.rs` tests contrast.

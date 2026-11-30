@@ -2,11 +2,13 @@
 //! cards, chips, tooltips and number formatting.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, AnyView, App, AssetSource, Context, Div, FocusHandle, FontWeight,
-    HighlightStyle, Keystroke, Rgba, SharedString, Stateful, StyledText, Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, AnyView, App, AssetSource, Context, Div, FocusHandle,
+    FontWeight, HighlightStyle, Keystroke, Rgba, ScrollHandle, SharedString, Stateful, StyledText, TextLayout, Window,
 };
 
 use super::theme::{Theme, FONT, MONO};
@@ -68,13 +70,40 @@ pub enum Edit {
     Ignored,
 }
 
-/// Plain text with a caret: typing, Backspace/Delete, Ctrl+Backspace (a word), ←/→/Home/End, ↑/↓ between
-/// lines, Ctrl+A (select all; the next key replaces or deletes it), Ctrl+C/X/V. The composer is multi-line
-/// (Shift+Enter breaks the line); fields are one line.
+/// Plain text with a caret and a selection: typing, Backspace/Delete (Ctrl: a word), ←/→ (Ctrl: a word),
+/// Home/End, ↑/↓ between lines, Shift with any of them selects, Ctrl+A/C/X/V. The mouse places the caret,
+/// drags a selection, double-click selects a word and triple-click a line. One-line fields scroll sideways
+/// to keep the caret in view; multi-line ones scroll up and down.
 pub struct Editor {
     pub buf: TextBuf,
     pub focus: FocusHandle,
     pub hint: SharedString,
+    ui: Rc<EditorUi>,
+}
+
+/// What the window remembers between frames: the laid-out text (for the mouse and ↑/↓), mouse presses
+/// waiting to be applied, the scroll position.
+#[derive(Default)]
+struct EditorUi {
+    layout: RefCell<Option<TextLayout>>,
+    /// set once the text has been painted (`TextLayout` panics when asked before that)
+    painted: Cell<bool>,
+    pending: RefCell<Vec<Mouse>>,
+    dragging: Cell<bool>,
+    /// one-line fields: how far the text is shifted left
+    x_off: Cell<f32>,
+    /// multi-line: the scroll container
+    scroll: ScrollHandle,
+    /// (caret, text length) when the caret was last kept in view: only a change scrolls again, so the
+    /// mouse wheel isn't fought
+    shown: Cell<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mouse {
+    /// display index, Shift held, click count
+    Down(usize, bool, usize),
+    Drag(usize),
 }
 
 /// The editing state behind an `Editor` (kept apart so it can be tested without a window).
@@ -83,8 +112,12 @@ pub struct TextBuf {
     pub text: String,
     /// byte offset of the caret (always on a char boundary)
     pub caret: usize,
-    pub all_selected: bool,
+    /// the other end of the selection, when there is one
+    pub anchor: Option<usize>,
     pub multiline: bool,
+    /// Enter without Shift submits (the composer, chat edits). Off: Enter breaks the line (multi-line fields
+    /// in Settings).
+    pub enter_submits: bool,
     pub secret: bool,
     pub max_len: usize,
 }
@@ -104,7 +137,14 @@ impl std::ops::DerefMut for Editor {
 
 impl Editor {
     pub fn new<T: 'static>(cx: &mut Context<T>, hint: impl Into<SharedString>, multiline: bool) -> Self {
-        Self { buf: TextBuf { multiline, max_len: 200_000, ..Default::default() }, focus: cx.focus_handle(), hint: hint.into() }
+        Self { buf: TextBuf { multiline, enter_submits: multiline, max_len: 200_000, ..Default::default() }, focus: cx.focus_handle(), hint: hint.into(), ui: Rc::default() }
+    }
+
+    /// A multi-line field where Enter breaks the line (Settings).
+    pub fn area<T: 'static>(cx: &mut Context<T>, hint: impl Into<SharedString>) -> Self {
+        let mut e = Self::new(cx, hint, true);
+        e.enter_submits = false;
+        e
     }
 
     pub fn with_text<T: 'static>(cx: &mut Context<T>, text: impl Into<String>, hint: impl Into<SharedString>) -> Self {
@@ -112,28 +152,63 @@ impl Editor {
         e.set(text);
         e
     }
+}
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 impl TextBuf {
     pub fn set(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.caret = self.text.len();
-        self.all_selected = false;
+        self.anchor = None;
     }
 
     pub fn take(&mut self) -> String {
         self.caret = 0;
-        self.all_selected = false;
+        self.anchor = None;
         std::mem::take(&mut self.text)
     }
 
-    fn insert(&mut self, s: &str) {
-        if self.all_selected {
-            self.text.clear();
-            self.caret = 0;
-            self.all_selected = false;
+    /// The selected range, when something is selected.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let a = self.anchor?;
+        (a != self.caret).then(|| a.min(self.caret)..a.max(self.caret))
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.text.len();
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        match self.selection() {
+            Some(r) => {
+                self.text.replace_range(r.clone(), "");
+                self.caret = r.start;
+                self.anchor = None;
+                true
+            }
+            None => {
+                self.anchor = None;
+                false
+            }
         }
+    }
+
+    /// Moves the caret; with `extend` the selection grows from where it was.
+    fn move_to(&mut self, i: usize, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert(self.caret);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = i.min(self.text.len());
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.delete_selection();
         let s: String = if self.multiline { s.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect() } else { s.chars().filter(|c| !c.is_control()).collect() };
         let room = self.max_len.saturating_sub(self.text.len());
         let mut s = s;
@@ -156,6 +231,48 @@ impl TextBuf {
         self.text[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(i)
     }
 
+    /// Start of the word before `i` (skipping spaces and punctuation first), as Ctrl+← goes.
+    fn word_left(&self, i: usize) -> usize {
+        let mut j = i;
+        while j > 0 && !is_word(self.text[..j].chars().next_back().unwrap_or(' ')) {
+            j = self.prev(j);
+        }
+        while j > 0 && is_word(self.text[..j].chars().next_back().unwrap_or(' ')) {
+            j = self.prev(j);
+        }
+        j
+    }
+
+    /// End of the word after `i`, as Ctrl+→ goes.
+    fn word_right(&self, i: usize) -> usize {
+        let mut j = i;
+        while j < self.text.len() && !is_word(self.text[j..].chars().next().unwrap_or(' ')) {
+            j = self.next(j);
+        }
+        while j < self.text.len() && is_word(self.text[j..].chars().next().unwrap_or(' ')) {
+            j = self.next(j);
+        }
+        j
+    }
+
+    /// Selects the word (or the run of spaces / the symbol) at `i`.
+    pub fn select_word(&mut self, i: usize) {
+        let i = i.min(self.text.len());
+        let at = self.text[i..].chars().next().or_else(|| self.text[..i].chars().next_back());
+        let Some(c) = at else { return };
+        let same = |x: char| if is_word(c) { is_word(x) } else if c.is_whitespace() { x.is_whitespace() && x != '\n' } else { x == c };
+        let mut s = i;
+        while s > 0 && self.text[..s].chars().next_back().is_some_and(same) {
+            s = self.prev(s);
+        }
+        let mut e = i;
+        while e < self.text.len() && self.text[e..].chars().next().is_some_and(same) {
+            e = self.next(e);
+        }
+        self.anchor = Some(s);
+        self.caret = e;
+    }
+
     fn line_start(&self, i: usize) -> usize {
         self.text[..i].rfind('\n').map(|j| j + 1).unwrap_or(0)
     }
@@ -174,24 +291,31 @@ impl TextBuf {
     }
 
     /// Apply a key. `clipboard` is the clipboard's text when the key is Ctrl+V; `copy` receives text for
-    /// Ctrl+C / Ctrl+X.
+    /// Ctrl+C / Ctrl+X. ↑/↓ go by text line here (`Editor::key` goes by the wrapped lines on screen).
     pub fn key(&mut self, k: &Keystroke, clipboard: Option<String>, copy: &mut Option<String>) -> Edit {
         let cmd = k.modifiers.control || k.modifiers.platform;
         let shift = k.modifiers.shift;
         if cmd {
             return match k.key.as_str() {
                 "a" => {
-                    self.all_selected = !self.text.is_empty();
+                    self.select_all();
                     Edit::Changed
                 }
-                "c" if self.all_selected && !self.secret => {
-                    *copy = Some(self.text.clone());
-                    Edit::Ignored
-                }
-                "x" if self.all_selected && !self.secret => {
-                    *copy = Some(self.take());
-                    Edit::Changed
-                }
+                "c" => match self.selection() {
+                    Some(r) if !self.secret => {
+                        *copy = Some(self.text[r].to_string());
+                        Edit::Ignored
+                    }
+                    _ => Edit::Ignored,
+                },
+                "x" => match self.selection() {
+                    Some(r) if !self.secret => {
+                        *copy = Some(self.text[r].to_string());
+                        self.delete_selection();
+                        Edit::Changed
+                    }
+                    _ => Edit::Ignored,
+                },
                 "v" => match clipboard {
                     Some(t) => {
                         self.insert(&t);
@@ -200,66 +324,81 @@ impl TextBuf {
                     None => Edit::Ignored,
                 },
                 "backspace" => {
-                    if self.all_selected {
-                        self.take();
-                        return Edit::Changed;
+                    if !self.delete_selection() {
+                        let cut = self.word_left(self.caret);
+                        self.text.replace_range(cut..self.caret, "");
+                        self.caret = cut;
                     }
-                    let before = &self.text[..self.caret];
-                    let trimmed = before.trim_end_matches([' ', '\t']);
-                    let cut = trimmed.rfind(|c: char| c.is_whitespace() || "/\\.,;:()[]{}".contains(c)).map(|i| i + 1).unwrap_or(0);
-                    let cut = if cut == self.caret { self.prev(self.caret) } else { cut };
-                    self.text.replace_range(cut..self.caret, "");
-                    self.caret = cut;
+                    Edit::Changed
+                }
+                "delete" => {
+                    if !self.delete_selection() {
+                        let end = self.word_right(self.caret);
+                        self.text.replace_range(self.caret..end, "");
+                    }
+                    Edit::Changed
+                }
+                "left" => {
+                    self.move_to(self.word_left(self.caret), shift);
+                    Edit::Changed
+                }
+                "right" => {
+                    self.move_to(self.word_right(self.caret), shift);
+                    Edit::Changed
+                }
+                "home" => {
+                    self.move_to(0, shift);
+                    Edit::Changed
+                }
+                "end" => {
+                    self.move_to(self.text.len(), shift);
                     Edit::Changed
                 }
                 "enter" if self.multiline => Edit::Submit,
                 _ => Edit::Ignored,
             };
         }
-        let sel = std::mem::take(&mut self.all_selected);
         match k.key.as_str() {
-            "enter" if self.multiline && shift => {
-                self.all_selected = sel;
+            "enter" if self.multiline && (shift || !self.enter_submits) => {
                 self.insert("\n");
                 Edit::Changed
             }
-            "enter" => {
-                self.all_selected = sel;
-                Edit::Submit
-            }
-            "backspace" | "delete" if sel => {
-                self.text.clear();
-                self.caret = 0;
-                Edit::Changed
-            }
+            "enter" => Edit::Submit,
             "backspace" => {
-                if self.caret == 0 {
-                    return Edit::Changed;
+                if !self.delete_selection() && self.caret > 0 {
+                    let p = self.prev(self.caret);
+                    self.text.replace_range(p..self.caret, "");
+                    self.caret = p;
                 }
-                let p = self.prev(self.caret);
-                self.text.replace_range(p..self.caret, "");
-                self.caret = p;
                 Edit::Changed
             }
             "delete" => {
-                let n = self.next(self.caret);
-                self.text.replace_range(self.caret..n, "");
+                if !self.delete_selection() {
+                    let n = self.next(self.caret);
+                    self.text.replace_range(self.caret..n, "");
+                }
                 Edit::Changed
             }
             "left" => {
-                self.caret = if sel { 0 } else { self.prev(self.caret) };
+                match self.selection() {
+                    Some(r) if !shift => self.move_to(r.start, false),
+                    _ => self.move_to(self.prev(self.caret), shift),
+                }
                 Edit::Changed
             }
             "right" => {
-                self.caret = if sel { self.text.len() } else { self.next(self.caret) };
+                match self.selection() {
+                    Some(r) if !shift => self.move_to(r.end, false),
+                    _ => self.move_to(self.next(self.caret), shift),
+                }
                 Edit::Changed
             }
             "home" => {
-                self.caret = self.line_start(self.caret);
+                self.move_to(self.line_start(self.caret), shift);
                 Edit::Changed
             }
             "end" => {
-                self.caret = self.line_end(self.caret);
+                self.move_to(self.line_end(self.caret), shift);
                 Edit::Changed
             }
             "up" if self.multiline => {
@@ -268,7 +407,7 @@ impl TextBuf {
                     return Edit::Ignored;
                 }
                 let col = self.column(self.caret);
-                self.caret = self.at_column(self.line_start(start - 1), col);
+                self.move_to(self.at_column(self.line_start(start - 1), col), shift);
                 Edit::Changed
             }
             "down" if self.multiline => {
@@ -277,22 +416,21 @@ impl TextBuf {
                     return Edit::Ignored;
                 }
                 let col = self.column(self.caret);
-                self.caret = self.at_column(end + 1, col);
+                self.move_to(self.at_column(end + 1, col), shift);
                 Edit::Changed
             }
             // (Windows reports Space without a key_char)
             "space" => {
-                self.all_selected = sel;
                 self.insert(" ");
                 Edit::Changed
             }
             "tab" if self.multiline => {
-                self.all_selected = sel;
                 self.insert("    ");
                 Edit::Changed
             }
             "escape" => {
-                if sel {
+                if self.selection().is_some() {
+                    self.anchor = None;
                     Edit::Changed
                 } else {
                     Edit::Ignored
@@ -300,63 +438,210 @@ impl TextBuf {
             }
             _ => match k.key_char.as_ref() {
                 Some(ch) if !ch.chars().any(char::is_control) => {
-                    self.all_selected = sel;
                     self.insert(ch);
                     Edit::Changed
                 }
-                _ => {
-                    self.all_selected = sel;
-                    Edit::Ignored
-                }
+                _ => Edit::Ignored,
             },
         }
     }
 
+    /// The text as drawn: dots for a secret, a space when empty (so the line has a height).
+    fn shown(&self) -> String {
+        if self.secret {
+            "•".repeat(self.text.chars().count())
+        } else if self.text.is_empty() {
+            " ".into()
+        } else {
+            self.text.clone()
+        }
+    }
+
+    /// Byte offset in the text → in `shown()`.
+    fn text_to_shown(&self, i: usize) -> usize {
+        if self.secret {
+            self.text[..i.min(self.text.len())].chars().count() * '•'.len_utf8()
+        } else {
+            i.min(self.text.len())
+        }
+    }
+
+    /// Byte offset in `shown()` → in the text.
+    fn shown_to_text(&self, i: usize) -> usize {
+        let i = if self.secret { self.text.char_indices().nth(i / '•'.len_utf8()).map(|(j, _)| j).unwrap_or(self.text.len()) } else { i.min(self.text.len()) };
+        let mut i = i;
+        while !self.text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
 }
 
 impl Editor {
-    /// The text as shown: a caret glyph at the caret when focused, the whole text highlighted when selected.
-    fn styled(&self, t: Theme, focused: bool) -> StyledText {
-        let shown = if self.secret { "•".repeat(self.text.chars().count().min(64)) } else { self.text.clone() };
-        let caret = if self.secret { shown.len() } else { self.caret };
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        let mut s = shown;
-        if self.all_selected && !s.is_empty() {
-            let mut sel = t.accent;
-            sel.a = 0.3;
-            highlights.push((0..s.len(), HighlightStyle { background_color: Some(sel.into()), ..Default::default() }));
+    /// A key, with ↑/↓ moving between the lines as wrapped on screen.
+    pub fn key(&mut self, k: &Keystroke, clipboard: Option<String>, copy: &mut Option<String>) -> Edit {
+        let plain = !(k.modifiers.control || k.modifiers.platform || k.modifiers.alt);
+        if self.multiline && plain && (k.key == "up" || k.key == "down") && self.ui.painted.get() {
+            if let Some(layout) = self.ui.layout.borrow().clone() {
+                let at = self.text_to_shown(self.caret);
+                if let Some(p) = layout.position_for_index(at) {
+                    let lh = layout.line_height();
+                    let b = layout.bounds();
+                    let y = if k.key == "up" { p.y - lh * 0.5 } else { p.y + lh * 1.5 };
+                    if y < b.top() || y > b.bottom() {
+                        // already on the first / last line: to the start / end, then the page may use it
+                        let end = if k.key == "up" { 0 } else { self.text.len() };
+                        if self.caret == end && self.selection().is_none() {
+                            return Edit::Ignored;
+                        }
+                        self.buf.move_to(end, k.modifiers.shift);
+                        return Edit::Changed;
+                    }
+                    let i = layout.index_for_position(gpui::point(p.x, y)).unwrap_or_else(|i| i);
+                    let i = self.shown_to_text(i);
+                    self.buf.move_to(i, k.modifiers.shift);
+                    return Edit::Changed;
+                }
+            }
         }
-        if focused && !self.all_selected {
-            const CARET: &str = "\u{258F}"; // ▏
-            s.insert_str(caret, CARET);
-            highlights.push((caret..caret + CARET.len(), HighlightStyle { color: Some(t.brand_a.into()), ..Default::default() }));
+        self.buf.key(k, clipboard, copy)
+    }
+
+    /// Applies the mouse presses since the last frame (called before rendering and before keys).
+    pub fn apply_mouse(&mut self) {
+        let pending: Vec<Mouse> = self.ui.pending.borrow_mut().drain(..).collect();
+        for m in pending {
+            match m {
+                Mouse::Down(i, shift, clicks) => {
+                    let i = self.shown_to_text(i);
+                    match clicks {
+                        1 => self.buf.move_to(i, shift),
+                        2 => self.buf.select_word(i),
+                        _ => {
+                            let (s, e) = (self.line_start(i), self.line_end(i));
+                            self.buf.anchor = Some(s);
+                            self.buf.caret = e;
+                        }
+                    }
+                }
+                Mouse::Drag(i) => {
+                    let i = self.shown_to_text(i);
+                    self.buf.anchor.get_or_insert(self.buf.caret);
+                    self.buf.caret = i;
+                }
+            }
         }
-        if s.is_empty() {
-            s.push(' ');
-        }
-        StyledText::new(s).with_highlights(highlights)
     }
 
     pub fn render(&self, id: impl Into<gpui::ElementId>, t: Theme, window: &Window) -> Stateful<Div> {
         let focused = self.focus.is_focused(window);
-        let focus = self.focus.clone();
         let empty = self.text.is_empty();
+        let multiline = self.multiline;
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        if let Some(r) = self.selection() {
+            let mut sel = t.accent;
+            sel.a = if focused { 0.35 } else { 0.18 };
+            highlights.push((self.text_to_shown(r.start)..self.text_to_shown(r.end), HighlightStyle { background_color: Some(sel.into()), ..Default::default() }));
+        }
+        let styled = StyledText::new(self.shown()).with_highlights(highlights);
+        let layout = styled.layout().clone();
+        *self.ui.layout.borrow_mut() = Some(layout.clone());
+        let caret = (focused && self.selection().is_none()).then(|| self.text_to_shown(self.caret));
+        let state = (self.caret, self.text.len());
+        let ui = self.ui.clone();
+        let caret_color = t.brand_a;
+        // paints the caret, keeps it in view and follows a drag (after the text is laid out)
+        let overlay = {
+            let ui = ui.clone();
+            let layout = layout.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    ui.painted.set(true);
+                    let lh = layout.line_height();
+                    if focused && ui.shown.get() != state {
+                        ui.shown.set(state);
+                        if let Some(p) = layout.position_for_index(caret.unwrap_or(0).min(layout.len())) {
+                            if multiline {
+                                let view = ui.scroll.bounds();
+                                let mut off = ui.scroll.offset();
+                                let before = off;
+                                if p.y < view.top() {
+                                    off.y += view.top() - p.y;
+                                } else if p.y + lh > view.bottom() {
+                                    off.y -= p.y + lh - view.bottom();
+                                }
+                                if off != before {
+                                    ui.scroll.set_offset(off);
+                                    window.request_animation_frame();
+                                }
+                            } else {
+                                let x = f32::from(p.x);
+                                let (left, right) = (f32::from(bounds.left()) + 12., f32::from(bounds.right()) - 12.);
+                                let old = ui.x_off.get();
+                                let new = if x > right { old + (x - right) } else if x < left { (old - (left - x)).max(0.) } else { old };
+                                if new != old {
+                                    ui.x_off.set(new);
+                                    window.request_animation_frame();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(c) = caret {
+                        if let Some(p) = layout.position_for_index(c.min(layout.len())) {
+                            window.paint_quad(gpui::fill(gpui::Bounds::new(p, gpui::size(px(1.5), lh)), caret_color));
+                        }
+                    }
+                    if ui.dragging.get() {
+                        let (ui2, layout2) = (ui.clone(), layout.clone());
+                        window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, _| {
+                            if phase == gpui::DispatchPhase::Bubble && ui2.dragging.get() {
+                                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                                    let i = layout2.index_for_position(ev.position).unwrap_or_else(|i| i);
+                                    ui2.pending.borrow_mut().push(Mouse::Drag(i));
+                                    window.refresh();
+                                } else {
+                                    ui2.dragging.set(false);
+                                }
+                            }
+                        });
+                        let ui3 = ui.clone();
+                        window.on_mouse_event(move |_: &gpui::MouseUpEvent, _, _, _| ui3.dragging.set(false));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        };
+        let text = div()
+            .relative()
+            .when(!multiline, |d| d.flex_none().left(px(-self.ui.x_off.get())))
+            .when(multiline, |d| d.w_full())
+            .child(styled)
+            // (a one-line field's text box is as wide as its text, so the hint isn't tied to its right edge)
+            .when(empty, |d| d.child(div().absolute().top_0().left_0().text_color(t.text3).when(multiline, |h| h.right_0()).when(!multiline, |h| h.whitespace_nowrap()).child(self.hint.clone())));
+        let focus = self.focus.clone();
+        let down_layout = layout;
         div()
             .id(id.into())
             .track_focus(&self.focus)
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| window.focus(&focus))
+            .on_mouse_down(gpui::MouseButton::Left, move |ev, window, _| {
+                window.focus(&focus);
+                if ui.painted.get() {
+                    let i = down_layout.index_for_position(ev.position).unwrap_or_else(|i| i);
+                    ui.pending.borrow_mut().push(Mouse::Down(i, ev.modifiers.shift, ev.click_count.max(1)));
+                    ui.dragging.set(ev.click_count <= 1);
+                }
+                window.refresh();
+            })
             .cursor_text()
             .text_size(px(14.))
             .text_color(t.text)
             .when(self.secret && !empty, |d| d.font_family(MONO))
-            .when(!self.multiline, |d| d.whitespace_nowrap().overflow_hidden())
-            .child(if empty && !focused {
-                div().text_color(t.text3).child(self.hint.clone())
-            } else if empty {
-                div().relative().child(self.styled(t, focused)).child(div().absolute().left(px(8.)).top_0().text_color(t.text3).child(self.hint.clone()))
-            } else {
-                div().child(self.styled(t, focused))
-            })
+            .when(!multiline, |d| d.whitespace_nowrap().overflow_hidden().min_w(px(0.)))
+            .when(multiline, |d| d.overflow_y_scroll().track_scroll(&self.ui.scroll))
+            .child(text)
+            .child(overlay)
     }
 
     /// A boxed one-line field.
@@ -367,6 +652,21 @@ impl Editor {
             .px(px(12.))
             .flex()
             .items_center()
+            .rounded(px(10.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(if focused { t.brand_a } else { t.line2 })
+    }
+
+    /// A boxed multi-line field (Settings), growing up to `max_h` and then scrolling.
+    pub fn area_box(&self, id: impl Into<gpui::ElementId>, t: Theme, window: &Window, min_h: f32, max_h: f32) -> Stateful<Div> {
+        let focused = self.focus.is_focused(window);
+        self.render(id, t, window)
+            .min_h(px(min_h))
+            .max_h(px(max_h))
+            .px(px(12.))
+            .py(px(9.))
+            .line_height(px(21.))
             .rounded(px(10.))
             .bg(t.surface)
             .border_1()
@@ -582,6 +882,45 @@ pub fn chip(t: Theme, text: impl Into<SharedString>, color: Rgba) -> Div {
         .child(text.into())
 }
 
+/// A clickable row of a list (assistants, MCP servers): an icon, a name over a one-line summary, an
+/// optional badge and a chevron; it opens to show its fields below. Callers add the click and any buttons.
+pub fn list_row(id: impl Into<gpui::ElementId>, t: Theme, open: bool, leading: Div, title: String, sub: String, badge: Option<Div>) -> Stateful<Div> {
+    let hover = t.surface2;
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(12.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(leading)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                .child(div().text_size(px(12.)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)),
+        )
+        .children(badge)
+        // (the chevron points down when open, right when closed)
+        .child(icon("chevron", 14., t.text3).when(!open, |s| s.with_transformation(gpui::Transformation::rotate(gpui::radians(-std::f32::consts::FRAC_PI_2)))))
+}
+
+/// The first `max` characters of `s` on one line (line breaks become spaces).
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max.saturating_sub(1)).collect::<String>())
+    } else {
+        flat
+    }
+}
+
 pub fn dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
     div().size(px(size)).flex_none().rounded(px(size / 2.)).bg(color.into())
 }
@@ -660,7 +999,7 @@ mod tests {
     }
 
     fn ed(multiline: bool) -> TextBuf {
-        TextBuf { multiline, max_len: 1000, ..Default::default() }
+        TextBuf { multiline, enter_submits: multiline, max_len: 1000, ..Default::default() }
     }
 
     #[test]
@@ -697,6 +1036,44 @@ mod tests {
         let mut one = ed(false);
         one.key(&key("v", None, true, false), Some("a\nb".into()), &mut copy);
         assert_eq!(one.text, "ab", "a field stays one line");
+    }
+
+    #[test]
+    fn selecting_and_words() {
+        let mut e = ed(false);
+        let mut copy = None;
+        e.set("hello big world");
+        e.key(&key("left", None, true, true), None, &mut copy);
+        assert_eq!(e.selection(), Some(10..15), "Ctrl+Shift+← selects a word");
+        e.key(&key("c", None, true, false), None, &mut copy);
+        assert_eq!(copy.take().as_deref(), Some("world"));
+        e.key(&key("X", Some("X"), false, true), None, &mut copy);
+        assert_eq!(e.text, "hello big X", "typing replaces the selection");
+        e.key(&key("home", None, false, false), None, &mut copy);
+        e.key(&key("right", None, true, false), None, &mut copy);
+        assert_eq!(e.caret, 5, "Ctrl+→ goes to the end of the word");
+        e.key(&key("end", None, false, true), None, &mut copy);
+        e.key(&key("backspace", None, false, false), None, &mut copy);
+        assert_eq!(e.text, "hello", "Backspace deletes the selection");
+        e.select_word(2);
+        assert_eq!(e.selection(), Some(0..5), "double-click selects the word");
+        e.key(&key("left", None, false, false), None, &mut copy);
+        assert_eq!((e.caret, e.selection()), (0, None), "← collapses to the start");
+        e.key(&key("delete", None, true, false), None, &mut copy);
+        assert_eq!(e.text, "", "Ctrl+Delete removes the word after");
+
+        // multi-line fields in Settings break the line on Enter; the composer sends
+        let mut area = ed(true);
+        area.enter_submits = false;
+        area.set("a");
+        assert_eq!(area.key(&key("enter", None, false, false), None, &mut copy), Edit::Changed);
+        assert_eq!(area.text, "a\n");
+        let mut secret = ed(false);
+        secret.secret = true;
+        secret.set("pässword");
+        assert_eq!(secret.shown().chars().count(), 8);
+        assert_eq!(secret.shown_to_text(secret.text_to_shown(3)), 3, "after \"pä\"");
+        assert_eq!(secret.shown_to_text(3 * 8), secret.text.len());
     }
 
     #[test]

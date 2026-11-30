@@ -93,6 +93,91 @@ pub fn parse_config(text: &str) -> Result<Vec<ServerConfig>> {
     Ok(out)
 }
 
+/// Writes servers back as the `{"mcpServers": {...}}` text Settings keeps (the inverse of `parse_config`).
+pub fn to_config(servers: &[ServerConfig]) -> String {
+    if servers.is_empty() {
+        return String::new();
+    }
+    let obj = |pairs: &[(String, String)]| Value::Object(pairs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect());
+    let mut map = serde_json::Map::new();
+    for s in servers {
+        let mut e = serde_json::Map::new();
+        if let Some(c) = &s.command {
+            e.insert("command".into(), json!(c));
+            if !s.args.is_empty() {
+                e.insert("args".into(), json!(s.args));
+            }
+            if !s.env.is_empty() {
+                e.insert("env".into(), obj(&s.env));
+            }
+            if let Some(d) = &s.cwd {
+                e.insert("cwd".into(), json!(d));
+            }
+        }
+        if let Some(u) = &s.url {
+            e.insert("url".into(), json!(u));
+            if !s.headers.is_empty() {
+                e.insert("headers".into(), obj(&s.headers));
+            }
+        }
+        if s.trust {
+            e.insert("trust".into(), json!(true));
+        }
+        if s.disabled {
+            e.insert("disabled".into(), json!(true));
+        }
+        map.insert(s.name.clone(), Value::Object(e));
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": map })).unwrap_or_default()
+}
+
+/// Splits a command line into words; "double quotes" keep spaces together.
+pub fn split_command(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut any) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// A command and its arguments as one line (words with spaces get quotes), for `split_command`.
+pub fn join_command(command: &str, args: &[String]) -> String {
+    std::iter::once(command).chain(args.iter().map(String::as_str)).map(|w| if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.to_string() }).collect::<Vec<_>>().join(" ")
+}
+
+/// `KEY=value; Other: value` → pairs (environment variables or HTTP headers).
+pub fn parse_pairs(text: &str) -> Vec<(String, String)> {
+    text.split([';', '\n'])
+        .filter_map(|p| {
+            let p = p.trim();
+            let at = p.find(['=', ':'])?;
+            let (k, v) = (p[..at].trim(), p[at + 1..].trim());
+            (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+pub fn fmt_pairs(pairs: &[(String, String)], sep: &str) -> String {
+    pairs.iter().map(|(k, v)| format!("{k}{sep}{v}")).collect::<Vec<_>>().join("; ")
+}
+
 /// `[A-Za-z0-9_-]` only (what tool names may contain); other characters become `_`.
 fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
@@ -650,6 +735,17 @@ fn result_text(r: &Value) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_rows_round_trip() {
+        assert_eq!(split_command(r#"npx -y @scope/srv "C:/My Notes" """#), vec!["npx", "-y", "@scope/srv", "C:/My Notes", ""]);
+        assert_eq!(join_command("npx", &["-y".into(), "C:/My Notes".into()]), r#"npx -y "C:/My Notes""#);
+        assert_eq!(parse_pairs("A=1; Authorization: Bearer x:y ;bad"), vec![("A".into(), "1".into()), ("Authorization".into(), "Bearer x:y".into())]);
+        let text = r#"{"mcpServers": {"b": {"url": "https://x/mcp", "headers": {"Authorization": "Bearer k"}, "disabled": true}, "a": {"command": "npx", "args": ["-y", "pkg"], "env": {"K": "v"}, "cwd": "C:/w", "trust": true}}}"#;
+        let servers = parse_config(text).unwrap();
+        assert_eq!(parse_config(&to_config(&servers)).unwrap(), servers);
+        assert_eq!(to_config(&[]), "");
+    }
 
     #[test]
     fn config_accepts_the_usual_shapes() {
