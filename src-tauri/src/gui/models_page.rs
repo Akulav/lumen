@@ -12,11 +12,12 @@ use crate::host::State;
 impl Lumen {
     pub fn render_models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div().id("models-page").size_full().overflow_y_scroll().track_scroll(&self.page_scroll).child(
+        div().id("models-page").size_full().overflow_y_scroll().flex().flex_col().items_center().track_scroll(&self.page_scroll).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(18.))
+                .w_full()
                 .p(px(28.))
                 .max_w(px(1100.))
                 .child(widgets::page_header(t, "Models & engine", "Models", "Download, load and switch the models that run on this computer."))

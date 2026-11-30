@@ -290,11 +290,12 @@ impl Lumen {
             }))));
 
         let dirty = self.settings_dirty;
-        div().id("settings-page").size_full().overflow_y_scroll().track_scroll(&self.page_scroll).child(
+        div().id("settings-page").size_full().overflow_y_scroll().flex().flex_col().items_center().track_scroll(&self.page_scroll).child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(18.))
+                .w_full()
                 .p(px(28.))
                 .max_w(px(900.))
                 .child(
@@ -373,11 +374,12 @@ impl Lumen {
             }))))
         };
         let shortcut = |k: &str, what: &str| div().flex().gap(px(12.)).text_size(px(12.5)).child(div().w(px(150.)).text_color(t.text3).child(k.to_string())).child(what.to_string());
-        div().id("about-page").size_full().overflow_y_scroll().child(
+        div().id("about-page").size_full().overflow_y_scroll().flex().flex_col().items_center().child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(18.))
+                .w_full()
                 .p(px(28.))
                 .max_w(px(820.))
                 .child(

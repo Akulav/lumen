@@ -7,6 +7,11 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-11-30
+
+### Fixed
+- Models, Settings and About stay centred in a maximized or wide window (they were stuck to the left).
+
 ## [0.20.1] - 2026-11-30
 
 ### Fixed
