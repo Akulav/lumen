@@ -7,6 +7,11 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-11-30
+
+### Fixed
+- The 0.20.0 builds failed on GitHub (so 0.20.0 was never published): Linux stopped compiling because a newer `libc` dropped a constant that GPUI's archive code still uses (pinned to 0.2.189), and the newest Clippy flagged a loop in Settings. The unused `semver` dependency is gone.
+
 ## [0.20.0] - 2026-11-29
 
 ### Changed

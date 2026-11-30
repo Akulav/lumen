@@ -184,8 +184,7 @@ impl Lumen {
                     cx.notify();
                 }))),
         );
-        for i in 0..self.assistant_edits.len() {
-            let (n, ins) = &self.assistant_edits[i];
+        for (i, (n, ins)) in self.assistant_edits.iter().enumerate() {
             let name = n.render(("as-name", i), t, window).h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.surface2).border_1().border_color(t.line2);
             let body = ins.render(("as-ins", i), t, window).min_h(px(54.)).p(px(10.)).rounded(px(8.)).bg(t.surface2).border_1().border_color(t.line2);
             assistants = assistants.child(
