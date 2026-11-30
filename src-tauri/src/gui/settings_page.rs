@@ -766,9 +766,9 @@ impl Lumen {
                 .flex()
                 .flex_col()
                 .gap(px(16.))
-                .w_full()
+                .w(px(widgets::page_width(window, 900.)))
+                .flex_none()
                 .p(px(28.))
-                .max_w(px(900.))
                 .child(
                     div()
                         .flex()
@@ -799,7 +799,7 @@ impl Lumen {
         }
     }
 
-    pub fn render_about(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_about(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let u = self.updates.clone();
         let update_card = {
@@ -846,9 +846,9 @@ impl Lumen {
                 .flex()
                 .flex_col()
                 .gap(px(18.))
-                .w_full()
+                .w(px(widgets::page_width(window, 820.)))
+                .flex_none()
                 .p(px(28.))
-                .max_w(px(820.))
                 .child(
                     widgets::card(t).child(
                         div()

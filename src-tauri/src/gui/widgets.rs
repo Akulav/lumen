@@ -968,6 +968,13 @@ pub fn tip(lines: Vec<String>, dark: bool) -> impl Fn(&mut Window, &mut App) -> 
 // Numbers
 // ---------------------------------------------------------------------------------------------
 
+/// A page column's exact width: the room next to the sidebar (272 px), at most `max`. An exact width, not
+/// w_full + max_w: with max_w GPUI measured wrapped text against the wider page first and kept that shorter
+/// height, so the end of a long page could not be scrolled to.
+pub fn page_width(window: &gpui::Window, max: f32) -> f32 {
+    (window.viewport_size().width / px(1.) - 272.).clamp(320., max)
+}
+
 pub fn fmt_bytes(b: u64) -> String {
     if b == 0 {
         return "0 GB".into();

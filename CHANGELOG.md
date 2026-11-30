@@ -7,6 +7,13 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-11-30
+
+### Fixed
+- Settings, Models & engine and About stopped scrolling before their end, so the last settings and models could not
+  be reached. Same cause as the chat fix in 0.23.0 (wrapped text measured against the wrong width); the pages now have
+  an exact width too.
+
 ## [0.23.0] - 2026-11-30
 
 ### Added
