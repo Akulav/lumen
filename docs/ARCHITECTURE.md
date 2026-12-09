@@ -58,7 +58,8 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 | `mcp.rs` | MCP client: config parsing, stdio and Streamable HTTP transports, tool listing and calls |
 | `metrics.rs` | 1 s sampler (RAM, VRAM, GPU/CPU, server counters), idle unload, crash detection |
 | `updater.rs` | update checks and installs (Lumen and llama.cpp) |
-| `install.rs` | Linux/macOS self-install, `--here`, `--uninstall` |
+| `install.rs` | Linux self-install, `--here`, `--uninstall`; macOS: "drag Lumen to Applications" check |
+| `macos.rs` | where a macOS Lumen.app runs from, and the update from the disk image |
 | `win.rs` / `unix.rs` | platform specifics (`mod platform`) |
 
 ## Hardware
@@ -105,7 +106,8 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 
 ## Storage
 
-Everything lives in `LumenData` next to the program (macOS: next to `Lumen.app`): `models/`, `runtime/`,
+Everything lives in `LumenData` next to the program (macOS: next to `Lumen.app`, except in Applications, where
+it is `~/Library/Application Support/Lumen`): `models/`, `runtime/`,
 `data/` (SQLite database, settings, backups for Undo), `logs/` and `instance.port` (single instance). Only when that folder isn't
 writable does Lumen use the OS app-data folder.
 
@@ -113,4 +115,5 @@ writable does Lumen use the OS app-data folder.
 
 `package.json` holds the version. Pushing a version bump to `main` runs `.github/workflows/release.yml`: tests on
 Windows and Ubuntu, builds for Windows (Inno Setup), Linux and macOS, then a GitHub release with exactly
-`Lumen-setup.exe`, `lumen-linux-x64`, `lumen-macos-arm64` and `SHA256SUMS.txt`.
+`Lumen-setup.exe`, `Lumen-macos-arm64.dmg`, `lumen-linux-x64`, `lumen-macos-arm64` (for the updater of macOS
+installs up to 0.26) and `SHA256SUMS.txt`.

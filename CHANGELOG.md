@@ -7,6 +7,30 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-09
+
+### Changed
+- **macOS installs like any Mac app**: the release now has `Lumen-macos-arm64.dmg`. Open it, drag Lumen onto the
+  Applications shortcut, start it from Launchpad. No terminal, no flags, no install-folder question. Lumen is signed
+  ad hoc (no Apple developer account), so macOS may refuse the first start: System Settings → Privacy & Security →
+  *Open Anyway*. Started from the disk image, from a copy macOS hasn't let out of quarantine yet, or as the bare
+  program, Lumen says to drag it to Applications first (or runs from there if you insist).
+- macOS: a Lumen.app in Applications keeps its models and chats in `~/Library/Application Support/Lumen`; nothing is
+  ever written inside the app. Installs that already have a `LumenData` next to Lumen.app (the
+  `~/Applications/Lumen` layout up to 0.26) keep using it.
+- macOS updates replace the whole Lumen.app with the one from the new disk image (SHA-256 checked first; the old app
+  is kept until the next start and put back if anything fails). If Lumen.app's folder can't be written to, the update
+  says so and changes nothing.
+
+### Removed
+- macOS: the self-install of the bare program (folder prompt, `--here`, `--install-dir`, `--uninstall`). Uninstall by
+  dragging Lumen.app to the Bin. Linux is unchanged.
+
+### Migration
+- The bare `lumen-macos-arm64` is still published next to the dmg, only for macOS installs up to 0.26: their updater
+  looks for that file and swaps it into their Lumen.app, which then runs as 0.27 and from then on updates from the dmg.
+  Without it those installs would see no update at all. It can go once they have moved on.
+
 ## [0.26.1] - 2026-12-09
 
 ### Fixed

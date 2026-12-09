@@ -33,14 +33,19 @@ impl Paths {
     pub fn resolve() -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("lumen"));
         let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        // macOS: <folder>/Lumen.app/Contents/MacOS/lumen → <folder>
+        // macOS: <folder>/Lumen.app/Contents/MacOS/lumen → <folder> (never inside the bundle: its seal
+        // covers every file, and an update replaces the whole app)
         let bundle = crate::updater::app_bundle(&exe).filter(|_| cfg!(target_os = "macos"));
         let folder = match bundle.as_ref().and_then(|b| b.parent()) {
             Some(p) => p.to_path_buf(),
             None => exe_dir.clone(),
         };
         let beside = folder.join("LumenData");
-        let root = if std::fs::create_dir_all(&beside).is_ok() && writable(&beside) {
+        // a Lumen.app dragged to Applications keeps its data in ~/Library/Application Support/Lumen like any
+        // Mac app, unless a LumenData already sits next to it; one in a folder of the user's own keeps it there
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let in_apps = bundle.is_some() && apps_folder(&folder, home.as_deref()) && !beside.is_dir();
+        let root = if !in_apps && std::fs::create_dir_all(&beside).is_ok() && writable(&beside) {
             beside
         } else {
             user_data_dir().unwrap_or(beside)
@@ -76,7 +81,13 @@ pub fn user_data_dir() -> Option<PathBuf> {
     Some(data.join("lumen"))
 }
 
-fn writable(dir: &Path) -> bool {
+/// /Applications or ~/Applications: the folders Mac apps are dragged to (data doesn't belong there).
+fn apps_folder(folder: &Path, home: Option<&Path>) -> bool {
+    folder == Path::new("/Applications") || home.is_some_and(|h| folder == h.join("Applications"))
+}
+
+/// Can files be created in `dir`? (Tried with a small probe file.)
+pub fn writable(dir: &Path) -> bool {
     let probe = dir.join(".probe");
     let ok = std::fs::write(&probe, b"x").is_ok();
     let _ = std::fs::remove_file(probe);
@@ -519,6 +530,17 @@ pub fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_apps_folders_keep_no_data() {
+        let home = Path::new("/Users/u");
+        assert!(apps_folder(Path::new("/Applications"), Some(home)));
+        assert!(apps_folder(Path::new("/Users/u/Applications"), Some(home)));
+        // an older install (~/Applications/Lumen/Lumen.app) and folders of the user's own keep LumenData beside
+        assert!(!apps_folder(Path::new("/Users/u/Applications/Lumen"), Some(home)));
+        assert!(!apps_folder(Path::new("/Users/u/Lumen"), Some(home)));
+        assert!(!apps_folder(Path::new("/Users/u/Applications"), None));
+    }
 
     /// A model isn't loaded at start unless asked: also not for a settings file from before 0.21, whose
     /// `autoload_model` was on by default.

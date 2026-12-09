@@ -2,17 +2,20 @@
 //! (Settings → About can turn that off), or when asked (the Check now button in About).
 //! Also looks for a newer llama.cpp build (runtime.rs installs it).
 //!
-//! A release has ONE file per system, and the same file installs and updates
+//! A release has one file per system, and the same file installs and updates
 //! (.github/workflows/release.yml), always checked against the release's SHA256SUMS.txt first -
 //! nothing changes when the download or its checksum fails:
 //!
 //! - Windows: `Lumen-setup.exe` (Inno Setup, src-tauri/installer/lumen.iss). It is started on this
 //!   install's folder (/SILENT: a progress window, no questions) and Lumen ends; the setup uninstalls the
 //!   old version (LumenData - models, chats, settings - stays), installs the new one and starts it.
-//! - Linux: `lumen-linux-x64`, macOS: `lumen-macos-arm64` - the program itself (the same file installs
-//!   itself on its first start: install.rs). It is downloaded, swapped in (this one becomes `.old`,
-//!   removed at the next start) and started again; on macOS inside Lumen.app, which is re-signed (ad hoc)
-//!   and reopened.
+//! - Linux: `lumen-linux-x64`, the program itself (the same file installs itself on its first start:
+//!   install.rs). It is downloaded, swapped in (this one becomes `.old`, removed at the next start) and
+//!   started again.
+//! - macOS: `Lumen-macos-arm64.dmg`, the disk image users drag Lumen.app from. It is attached (hidden,
+//!   read-only), its Lumen.app copied next to the running one, which is set aside as `.Lumen.app.old`
+//!   (removed at the next start) and replaced; then the new app is opened. The bare `lumen-macos-arm64` is
+//!   still published for installs up to 0.26, whose updater swaps that program into their bundle.
 //!
 //! A copy built on this computer (…/target/… or the repository's dist folder) is never replaced.
 
@@ -37,7 +40,7 @@ pub fn asset_name() -> &'static str {
     if cfg!(windows) {
         "Lumen-setup.exe"
     } else if cfg!(target_os = "macos") {
-        "lumen-macos-arm64"
+        "Lumen-macos-arm64.dmg"
     } else {
         "lumen-linux-x64"
     }
@@ -252,6 +255,9 @@ async fn install_inner(app: &AppHandle, state: &AppState, rel: &AppRelease) -> R
     if rel.file.is_empty() || rel.sums.is_empty() {
         return Err(anyhow!("the release {} has no {} with a checksum", rel.version, asset_name()));
     }
+    // (macOS: before the download, so a folder Lumen can't write to fails at once)
+    #[cfg(target_os = "macos")]
+    let bundle = crate::macos::check_replaceable(&exe)?;
     let work = state.paths.root.join("updates");
     std::fs::create_dir_all(&work)?;
     let file = work.join(format!("{}-{}", rel.version, asset_name()));
@@ -267,7 +273,14 @@ async fn install_inner(app: &AppHandle, state: &AppState, rel: &AppRelease) -> R
     {
         run_setup(&file, app_dir, &state.paths.root.join("logs").join("setup.log"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app_dir;
+        // (hdiutil and ditto take a while: off the async workers)
+        tokio::task::spawn_blocking(move || crate::macos::install_dmg(&file, &bundle, &work)).await.map_err(|e| anyhow!("{e}"))??;
+        relaunch(&exe)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = app_dir;
         use std::os::unix::fs::PermissionsExt;
@@ -327,8 +340,8 @@ pub fn sibling(exe: &Path, ext: &str) -> PathBuf {
 }
 
 /// Puts the new program in this one's place (this one is kept as .old until the next start removes it).
-/// (Linux, macOS: on Windows the setup replaces the program.)
-#[cfg_attr(windows, allow(dead_code))]
+/// (Linux: on Windows the setup replaces the program, on macOS the whole Lumen.app is replaced.)
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn swap(exe: &Path, new: &Path) -> Result<()> {
     let old = sibling(exe, "old");
     let _ = std::fs::remove_file(&old);
@@ -347,14 +360,13 @@ pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Starts the (new) program once this one has ended (the single-instance guard would otherwise hand
-/// the start back to us). macOS: re-sign the bundle (its seal covers the program) and reopen it.
+/// the start back to us). macOS: opens the (new) Lumen.app.
 #[cfg(not(windows))]
 fn relaunch(exe: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new("/bin/sh");
     match app_bundle(exe).filter(|_| cfg!(target_os = "macos")) {
         Some(bundle) => {
-            let _ = std::process::Command::new("codesign").args(["--force", "--deep", "--sign", "-"]).arg(&bundle).status();
             cmd.arg("-c").arg("sleep 2; open -n \"$0\"").arg(&bundle);
         }
         None => {
@@ -373,6 +385,13 @@ pub fn cleanup(state: &AppState) {
     if let Ok(exe) = std::env::current_exe() {
         for p in [sibling(&exe, "old"), sibling(&exe, "new")] {
             let _ = std::fs::remove_file(p);
+        }
+        // macOS: the Lumen.app an update replaced, or an unfinished copy of the new one
+        if let Some(bundle) = app_bundle(&exe).filter(|_| cfg!(target_os = "macos")) {
+            let (new, old) = crate::macos::bundle_siblings(&bundle);
+            for p in [new, old] {
+                let _ = std::fs::remove_dir_all(p);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(state.paths.root.join("updates"));
@@ -452,6 +471,15 @@ mod tests {
         assert!(swap(&exe, &dir.join("missing")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// release.yml fills in @VERSION@ when it builds Lumen.app; the bundle runs the program `lumen`.
+    #[test]
+    fn app_bundle_plist_is_a_template() {
+        let p = include_str!("../installer/Info.plist");
+        assert!(p.contains("<key>CFBundleShortVersionString</key><string>@VERSION@</string>"));
+        assert!(p.contains("<key>CFBundleExecutable</key><string>lumen</string>"));
+        assert!(p.contains("<key>CFBundleIconFile</key><string>icon</string>"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod imagegen;
 mod gui;
 mod host;
 mod llm;
+mod macos;
 mod mcp;
 mod metrics;
 mod models;
@@ -56,8 +57,9 @@ fn main() {
         println!("Lumen {} (made by Akulav)", env!("CARGO_PKG_VERSION"));
         return;
     }
-    // Linux / macOS: the downloaded program installs itself (app menu entry / Lumen.app) and runs from there;
-    // also handles --uninstall. Returns false when this process should end (the installed copy took over).
+    // Linux: the downloaded program installs itself (app menu entry) and runs from there; also handles
+    // --uninstall. macOS: asks to drag Lumen.app to Applications when it runs from the disk image (or
+    // isn't an app). Returns false when this process should end.
     #[cfg(not(windows))]
     if !install::first_run() {
         return;

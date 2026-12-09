@@ -34,7 +34,7 @@ One file per system. The same file installs Lumen the first time and updates it 
 | :-- | :-- | :-- |
 | 🪟 **Windows 10 / 11** (x64) | [`Lumen-setup.exe`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-setup.exe) | Asks where to install. No admin rights needed. |
 | 🐧 **Linux** (x64) | [`lumen-linux-x64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-linux-x64) | X11 or Wayland desktop, Vulkan-capable graphics driver |
-| 🍎 **macOS** (Apple Silicon) | [`lumen-macos-arm64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-macos-arm64) | macOS 11+ |
+| 🍎 **macOS** (Apple Silicon) | [`Lumen-macos-arm64.dmg`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-macos-arm64.dmg) | macOS 11+. Open it and drag Lumen to Applications. |
 
 Every release also ships `SHA256SUMS.txt` so you can verify your download.
 
@@ -105,12 +105,11 @@ It asks for an install folder with your system's folder picker (default `~/.loca
 Running a newer download later updates the installed copy in its folder. Uninstall with `<folder>/lumen --uninstall`.
 
 ### macOS (Apple Silicon)
-```bash
-chmod +x lumen-macos-arm64
-xattr -d com.apple.quarantine lumen-macos-arm64
-./lumen-macos-arm64
-```
-It asks for an install folder (default `~/Applications/Lumen`) and creates `Lumen.app` there.
+Open `Lumen-macos-arm64.dmg` and drag **Lumen** onto the **Applications** folder next to it, then start Lumen from
+Launchpad or Applications. Lumen is signed ad hoc, not by an Apple developer account, so the first start may be
+refused ("Apple could not verify…"): open *System Settings → Privacy & Security* and click **Open Anyway** (once).
+Its data goes to `~/Library/Application Support/Lumen`. Uninstall by dragging Lumen.app to the Bin (delete that
+folder too to remove models and chats).
 
 ### First chat
 1. **Start Lumen.** It downloads the llama.cpp engine (about 100 MB) on its own.
@@ -141,11 +140,12 @@ In **Settings → MCP servers**, paste servers in the usual `mcpServers` JSON fo
 
 ## 📁 Where your data lives
 
-**In the install folder you chose**, in `LumenData` next to the program (on macOS next to `Lumen.app`). Install on
-`D:\AI\Lumen` and every model, chat and the engine go to `D:\AI\Lumen\LumenData`. The folder is remembered (Windows: by
-the setup; Linux/macOS: in `~/.config/lumen/install-dir` or `~/Library/Application Support/lumen/install-dir`), so
-updates keep everything in place. Only if that folder can't be written to does Lumen fall back to the OS's app-data
-folder.
+**In the install folder you chose**, in `LumenData` next to the program. Install on `D:\AI\Lumen` and every model,
+chat and the engine go to `D:\AI\Lumen\LumenData`. The folder is remembered (Windows: by the setup; Linux: in
+`~/.config/lumen/install-dir`), so updates keep everything in place. Only if that folder can't be written to does
+Lumen fall back to the OS's app-data folder. **macOS:** a Lumen.app in Applications keeps its data in
+`~/Library/Application Support/Lumen` like any Mac app; one in a folder of your own (or one that already has a
+`LumenData` next to it, as installs before 0.27 do) keeps `LumenData` next to `Lumen.app`.
 
 | Path | Contents |
 | :-- | :-- |
@@ -159,9 +159,9 @@ folder.
 | Flag | Meaning |
 | :-- | :-- |
 | `--version` | Print the version and exit |
-| `--here` | Linux / macOS: run where the program is instead of installing it |
-| `--install-dir <folder>` | Linux / macOS: install into this folder without asking |
-| `--uninstall [--delete-data]` | Linux / macOS: remove the program and its menu entry / app (and the data) |
+| `--here` | Linux: run where the program is instead of installing it |
+| `--install-dir <folder>` | Linux: install into this folder without asking |
+| `--uninstall [--delete-data]` | Linux: remove the program and its menu entry (and the data) |
 
 Closing the window ends Lumen and stops the engine. Starting Lumen while it already runs brings its window to the front.
 
@@ -185,15 +185,18 @@ Closing the window ends Lumen and stops the engine. Starting Lumen while it alre
    (`patch` | `minor` | `major`; keeps `package.json`, `src-tauri/Cargo.toml` and `Cargo.lock` in sync).
 2. Push to `main` (`npm run release` checks everything first).
 3. If no release with that version exists, the **Release** workflow tests and builds all three systems, tags the
-   commit `vX.Y.Z` and publishes a GitHub release with exactly three programs, `Lumen-setup.exe`, `lumen-linux-x64`
-   and `lumen-macos-arm64`, plus `SHA256SUMS.txt`. The **CI** workflow checks every push and pull request.
+   commit `vX.Y.Z` and publishes a GitHub release with exactly `Lumen-setup.exe`, `Lumen-macos-arm64.dmg`,
+   `lumen-linux-x64`, `lumen-macos-arm64` (the bare program, only for the updater of macOS installs up to 0.26) and
+   `SHA256SUMS.txt`. The **CI** workflow checks every push and pull request.
 
 ### How updates are applied
 
 An update downloads this system's file, checks it against `SHA256SUMS.txt`, then
 
 - **Windows:** runs `Lumen-setup.exe` silently on your install folder; it replaces the program and starts it.
-- **Linux / macOS:** swaps the program in place (macOS: inside Lumen.app, which is re-signed) and starts it again.
+- **Linux:** swaps the program in place and starts it again.
+- **macOS:** opens the new disk image out of sight, replaces Lumen.app with the one inside (the old one is removed at
+  the next start) and opens it again. If Lumen.app's folder can't be written to, it says so and changes nothing.
 
 The llama.cpp engine is offered the same way. A copy built from source never replaces itself with a download.
 

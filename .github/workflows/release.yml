@@ -5,12 +5,15 @@ name: Release
 # v<version> on that commit and publishes the release. A version that already has its tag is skipped, so nothing is
 # published twice. "Run workflow" on the Actions page does the same for the current version (e.g. after a failed run).
 #
-# Three files, one per system, and the same file installs and updates (src-tauri/src/updater.rs downloads it):
+# One file per system, and the same file installs and updates (src-tauri/src/updater.rs downloads it):
 #   Lumen-setup.exe          Windows: the setup wizard (Inno Setup, src-tauri/installer/lumen.iss) - also the update
+#   Lumen-macos-arm64.dmg    macOS: a disk image with Lumen.app (signed ad hoc) and an Applications shortcut to drag
+#                            it onto; an update replaces Lumen.app with the one inside
 #   lumen-linux-x64          Linux: the program; it installs itself (app menu entry) on its first start
-#   lumen-macos-arm64        macOS: the program; it builds ~/Applications/Lumen.app around itself on its first start
-#   SHA256SUMS.txt           checksums of the three: an update refuses a file that doesn't match
-# (No disk image, zip or other extras: src-tauri/src/install.rs does the Linux / macOS install.)
+#   lumen-macos-arm64        macOS, for installs up to 0.26 only: the bare program their updater swaps into Lumen.app
+#                            (keep it until those have moved on; new installs come from the dmg)
+#   SHA256SUMS.txt           checksums of the four: an update refuses a file that doesn't match
+# (No zip or other extras: src-tauri/src/install.rs does the Linux install.)
 # The release notes are the version's section of CHANGELOG.md (scripts/release-notes.ps1).
 
 on:
@@ -83,17 +86,18 @@ jobs:
           - name: windows-x64
             os: windows-latest
             bin: lumen.exe
-            asset: Lumen-setup.exe   # (made by the setup step below: the only Windows file)
+            assets: Lumen-setup.exe   # (made by the setup step below: the only Windows file)
           - name: linux-x64
             # (the oldest supported Ubuntu: the program then also runs on older Linux systems)
             os: ubuntu-22.04
             bin: lumen
-            asset: lumen-linux-x64
+            assets: lumen-linux-x64
           - name: macos-arm64
             # (Apple Silicon only; the linker gives an arm64 program the ad-hoc signature macOS needs to run it)
             os: macos-15
             bin: lumen
-            asset: lumen-macos-arm64
+            # (the disk image, and the bare program for the updater of installs up to 0.26; in ls order)
+            assets: Lumen-macos-arm64.dmg lumen-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -111,9 +115,42 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          # (Windows has ONE file, the setup below: it installs and it updates. Linux and macOS: the program itself,
-          # which installs itself on its first start and is also what an update downloads)
-          if [ "${{ runner.os }}" != "Windows" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"; fi
+          # (Windows has ONE file, the setup below: it installs and it updates. Linux: the program itself, which
+          # installs itself on its first start and is also what an update downloads. macOS: the disk image below,
+          # plus the bare program for older installs' updater)
+          if [ "${{ runner.os }}" == "Linux" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-linux-x64; fi
+          if [ "${{ runner.os }}" == "macOS" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-macos-arm64; fi
+      - name: macOS app and disk image (Lumen.app, ad hoc signed, in Lumen-macos-arm64.dmg with an Applications shortcut)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(node -p "require('./package.json').version")"
+          stage="$RUNNER_TEMP/dmg"
+          app="$stage/Lumen.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp src-tauri/target/release/lumen "$app/Contents/MacOS/lumen"
+          chmod 755 "$app/Contents/MacOS/lumen"
+          sed "s/@VERSION@/$v/g" src-tauri/installer/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          # (no paid Apple certificate: an ad-hoc signature, which Apple Silicon needs to run the app at all)
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ln -s /Applications "$stage/Applications"
+          # (hdiutil now and then fails with "Resource busy" on hosted runners: try again)
+          for try in 1 2 3; do
+            hdiutil create -volname Lumen -srcfolder "$stage" -fs HFS+ -format UDZO -ov dist/Lumen-macos-arm64.dmg && break
+            sleep 10
+          done
+          hdiutil verify dist/Lumen-macos-arm64.dmg
+          # the image must hold the app and the shortcut (what the user drags, and what an update copies out)
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" dist/Lumen-macos-arm64.dmg
+          test -x "$mnt/Lumen.app/Contents/MacOS/lumen" && test -L "$mnt/Applications"
+          "$mnt/Lumen.app/Contents/MacOS/lumen" --version
+          codesign --verify --deep --strict "$mnt/Lumen.app"
+          hdiutil detach "$mnt"
       - name: Windows setup wizard (Lumen-setup.exe, with its uninstaller)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -123,11 +160,11 @@ jobs:
           $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
           & $iscc /Qp "/DAppVersion=$v" "/DExe=$PWD\src-tauri\target\release\lumen.exe" "/O$PWD\dist" src-tauri\installer\lumen.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Exactly one file for this system
+      - name: Exactly this system's files
         shell: bash
         run: |
           ls -l dist
-          test "$(ls dist | wc -l)" -eq 1 && test -f "dist/${{ matrix.asset }}" || { echo "::error::dist must hold only ${{ matrix.asset }}"; exit 1; }
+          test "$(ls dist | LC_ALL=C sort | tr '\n' ' ')" = "${{ matrix.assets }} " || { echo "::error::dist must hold only ${{ matrix.assets }}"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -144,10 +181,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums (of the three files)
+      - name: Checksums (of the four files)
         run: |
           cd dist
-          test "$(ls | LC_ALL=C sort | tr '\n' ' ')" = "Lumen-setup.exe lumen-linux-x64 lumen-macos-arm64 " || { ls; echo "::error::expected exactly the three release files"; exit 1; }
+          test "$(ls | LC_ALL=C sort | tr '\n' ' ')" = "Lumen-macos-arm64.dmg Lumen-setup.exe lumen-linux-x64 lumen-macos-arm64 " || { ls; echo "::error::expected exactly the four release files"; exit 1; }
           sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Release notes from CHANGELOG.md
         shell: pwsh
