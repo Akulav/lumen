@@ -7,6 +7,11 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-09
+
+### Fixed
+- Tooltips with long lines (the context meter's, for one) no longer draw the wrapped lines on top of each other.
+
 ## [0.26.0] - 2026-12-09
 
 ### Added

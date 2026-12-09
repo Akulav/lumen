@@ -942,10 +942,13 @@ pub struct Tip {
 impl Render for Tip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let (bg, fg, border) = if self.dark { (rgb(0x262b36), rgb(0xf2f4f8), gpui::rgba(0xffffff26)) } else { (rgb(0xffffff), rgb(0x141821), gpui::rgba(0x141e3c26)) };
+        // A tip that wraps gets an exact width: with only max_w GPUI measured the wrapped lines against the
+        // unbounded width, kept the one-line height and drew the second line over the next one.
+        let wraps = self.lines.iter().any(|l| l.chars().count() > 58);
         div()
             .flex()
             .flex_col()
-            .max_w(px(420.))
+            .when(wraps, |d| d.w(px(420.)))
             .px(px(10.))
             .py(px(6.))
             .rounded(px(8.))
