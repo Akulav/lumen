@@ -14,8 +14,8 @@ The owner wants every change to ship as a release. For **every** change set (fea
 2. Verify before saying it is done, and report each result honestly (paste the failure if one fails):
    - `cargo clippy --locked --all-targets -- -D warnings` in `src-tauri` with zero warnings, and `cargo test --locked`
      (low on RAM: add `-j 4`; on a full E: drive set `CARGO_TARGET_DIR` to another disk)
-   - Linux/macOS-only code can't be built here: type-check `unix.rs` / `install.rs` with a scratch crate that includes
-     them by `#[path]` (+ stubs for crate fns), `cargo clippy --target x86_64-unknown-linux-gnu` and
+   - Linux/macOS-only code can't be built here (the full crate needs a C toolchain for `ring`): type-check `unix.rs` /
+     `install.rs` / `macos.rs` with a scratch crate that includes them by `#[path]` (+ stubs for crate fns), `cargo clippy --target x86_64-unknown-linux-gnu` and
      `--target aarch64-apple-darwin -- -D warnings` (both std targets are installed); CI then builds all three
    - `scripts\*.ps1` parse and stay ASCII-only; workflow YAML parses if touched; the setup compiles if
      `src-tauri/installer` changed (`ISCC` is in `%LOCALAPPDATA%\Programs\Inno Setup 6`)
@@ -30,8 +30,8 @@ The owner wants every change to ship as a release. For **every** change set (fea
   `lumen.exe` and the setup, copies them to `dist\Lumen\Lumen.exe` and `dist\Lumen-setup.exe`, launches the exe.
   `run.bat build` (no launch) / `quick` (exe only) / `dev` / `clean`.
 - Any system: `cargo build --release --locked` in `src-tauri` → `src-tauri/target/release/lumen(.exe)`, one file (icons,
-  logo and the Inter font are embedded). The release workflow makes the Windows setup; Linux/macOS programs install
-  themselves. `run.bat dev` = `cargo run`.
+  logo and the Inter font are embedded). The release workflow makes the Windows setup and the macOS Lumen.app + dmg;
+  the Linux program installs itself. `run.bat dev` = `cargo run`.
 - Linux build deps (GPUI): `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev
   libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev
   libxcb-render0-dev pkg-config`. Node is only used for `npm run version:bump` / `release` (no npm packages).
@@ -47,9 +47,11 @@ The owner wants every change to ship as a release. For **every** change set (fea
   `check` (versions agree, tag `vX.Y.Z` not on GitHub yet) → `tests` (Windows + Ubuntu 22.04) → `build` (windows-latest,
   ubuntu-22.04, macos-15) → `release` (SHA256SUMS.txt, notes from CHANGELOG via `scripts/release-notes.ps1`, creates
   the tag, publishes; `-beta` versions are pre-releases). **Never create or push `v*` tags by hand.**
-- Exactly three files, one per system – the same file installs and updates (updater.rs `asset_name`):
-  `Lumen-setup.exe` (Windows, Inno Setup), `lumen-linux-x64`, `lumen-macos-arm64`, plus `SHA256SUMS.txt`. No dmg,
-  zip or other extras (release.yml fails if any appear). Keep these names: installed copies look for them.
+- Exactly four files – per system the same file installs and updates (updater.rs `asset_name`): `Lumen-setup.exe`
+  (Windows, Inno Setup), `Lumen-macos-arm64.dmg` (Lumen.app + Applications shortcut, `hdiutil create`), `lumen-linux-x64`,
+  plus `lumen-macos-arm64` (the bare program, **only for the updater of macOS installs ≤ 0.26**, which swaps it into
+  their bundle; drop it once those are gone) and `SHA256SUMS.txt`. No zip or other extras (release.yml fails if any
+  appear). Keep these names: installed copies look for them.
 - `.github/workflows/ci.yml`: every push/PR – versions agree, UI scripts parse, `cargo clippy -D warnings` + `cargo
   test` on Windows / Ubuntu 22.04 / macOS 15, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
   committed (`--locked`, `npm ci`); a new dependency's lockfile change goes in the same commit.
@@ -66,18 +68,27 @@ The owner wants every change to ship as a release. For **every** change set (fea
 - **Linux** (`install.rs`): the downloaded program asks for an install folder (zenity/kdialog; `--install-dir`;
   default `~/.local/share/lumen`, remembered in `~/.config/lumen/install-dir`), copies itself to `<folder>/lumen`, writes
   `lumen.desktop` (app menu + Desktop) and starts that copy; `--here`, `--uninstall [--delete-data]`, `--version`.
-- **macOS** (`install.rs`): the downloaded program, started outside a bundle, asks for a folder (Finder; default
-  `~/Applications/Lumen`) and builds `<folder>/Lumen.app` around a copy of itself (`src-tauri/installer/Info.plist` compiled in, icon.icns, quarantine removed, ad-hoc
-  `codesign`) and `open`s it. `--here`, `--uninstall [--delete-data]`.
+- **macOS** (since 0.27): a normal drag-to-install app. release.yml's macos-15 job builds `Lumen.app`
+  (`src-tauri/installer/Info.plist` with @VERSION@ filled in, icon.icns, ad-hoc `codesign`) and packs it with an
+  `/Applications` symlink into `Lumen-macos-arm64.dmg` (`hdiutil create`, then mounted and checked). No self-install,
+  no flags, no folder prompt: `install.rs` `mac::first_run` only shows a native dialog (osascript) when Lumen runs from
+  the mounted dmg, from App Translocation (quarantined, not moved yet) or as the bare program (`macos::mac_location`),
+  saying to drag it to Applications (buttons: Quit / Open the download page, or Run from here). Not notarized: the
+  first start may need System Settings → Privacy & Security → Open Anyway. Uninstall = drag to the Bin.
 - **Everything lives in the install folder** (owner's rule, like akulav-mc-launcher): `Paths::resolve` → `LumenData`
   next to the program (macOS: next to Lumen.app, never inside it). The OS app-data folder only when that folder isn't
-  writable. (Migrations from layouts before 0.15 were removed in 0.16.)
-- Linux/macOS: `--after-update` (the updater's relaunch) runs in place like `--here`.
+  writable – and on macOS when Lumen.app sits in `/Applications` or `~/Applications` without a LumenData beside it
+  (`~/Library/Application Support/Lumen`, like any Mac app; older `~/Applications/Lumen/LumenData` installs keep theirs).
+  (Migrations from layouts before 0.15 were removed in 0.16.)
+- Linux: `--after-update` (the updater's relaunch) runs in place like `--here`.
 - **Updater** (`updater.rs`): checks 20 s after start + every 6 h (setting `check_updates`) and on demand; also offers
   newer llama.cpp builds. Install = download → SHA-256 against the release's `SHA256SUMS.txt` → Windows: start the setup
   detached with `/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LAUNCH=1 /DIR=<app dir> /LOG=…` and exit;
-  Linux/macOS: swap the program (`.old` kept until next start), macOS re-signs the bundle, relaunch via `sh -c 'sleep 2;
-  …'` (the single-instance check, `gui/single_instance.rs`, would hand an earlier start to the old copy). A copy built here (`…/target/…` or `<repo>/dist/…`)
+  Linux: swap the program (`.old` kept until next start); macOS (`macos.rs`): fail early with a readable message if
+  Lumen.app's folder isn't writable, `hdiutil attach -nobrowse -readonly` the dmg, `ditto` its Lumen.app to
+  `.Lumen.app.new`, strip quarantine, re-sign only if `codesign --verify` fails, swap (running app → `.Lumen.app.old`,
+  removed at next start; rolled back on failure), detach. Both relaunch via `sh -c 'sleep 2;
+  …'` (macOS: `open -n` the app; the single-instance check, `gui/single_instance.rs`, would hand an earlier start to the old copy). A copy built here (`…/target/…` or `<repo>/dist/…`)
   never updates itself (`self_built`). Nothing installs without the user confirming in the window.
 
 ## Platform code
@@ -145,7 +156,8 @@ src-tauri/src/
   extract.rs    text from code/text/PDF/DOCX; prompts.rs every system prompt
   metrics.rs    1 s sampler: RAM, VRAM, GPU/CPU load, llama-server /metrics → `metrics`; idle unload; crash check
   updater.rs    update check (Lumen + llama.cpp), SHA256-verified install per OS, relaunch, cleanup
-  install.rs    Linux / macOS self-install (menu entry / Lumen.app), --here, --uninstall (not on Windows)
+  install.rs    Linux self-install (menu entry), --here, --uninstall; macOS "drag to Applications" dialog (not on Windows)
+  macos.rs      where a macOS Lumen.app runs from (dmg / translocated / bare), update from the dmg
   win.rs        platform on Windows: job object, console-free spawns, PDH GPU counters, commit memory, window icons
   unix.rs       platform on Linux/macOS: parent-death signal, process groups, sysinfo RAM/CPU, free memory
 ```
