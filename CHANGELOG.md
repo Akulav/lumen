@@ -7,6 +7,13 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-09
+
+### Added
+- **Qwen4 35B-A3B Uncensored** (MoE, 3B active) in Models → Recommended: four sizes (Q4_K_M, IQ4_XS, IQ3_XXS,
+  IQ2_XS, 22–35 GB) from bartowski's quants of OpenUncensored's model, for 12–24 GB cards with the experts that
+  don't fit in RAM. They carry an "Uncensored" chip and are never picked as "Best for this PC".
+
 ## [0.24.0] - 2026-11-30
 
 ### Added

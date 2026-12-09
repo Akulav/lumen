@@ -78,8 +78,9 @@ pub fn model_fit(size_gb: f64, moe: bool, info: &LlmInfo, backend: &str) -> Fit 
 
 /// The catalog's best model (it is ordered best quality first) that runs well here; None until the hardware
 /// is known. A GPU wants the best one that fits in VRAM; without one, the best that runs on the CPU at a
-/// usable speed; failing both, the smallest that fits at all.
+/// usable speed; failing both, the smallest that fits at all. Uncensored models are never picked for the user.
 pub fn recommend<'a>(catalog: &'a [CatalogEntry], info: &LlmInfo, backend: &str) -> Option<&'a CatalogEntry> {
+    let catalog: Vec<&CatalogEntry> = catalog.iter().filter(|c| !c.uncensored).collect();
     if !info.hw_checked || catalog.is_empty() {
         return None;
     }
@@ -91,6 +92,7 @@ pub fn recommend<'a>(catalog: &'a [CatalogEntry], info: &LlmInfo, backend: &str)
         .or_else(|| catalog.iter().find(|c| fit(c) == Fit::Offload))
         .or_else(|| catalog.iter().rev().find(|c| fit(c) != Fit::Big))
         .or(catalog.last())
+        .copied()
 }
 
 /// "AMD Radeon RX 7800 XT · 16 GB VRAM · 32 GB RAM", or that models run on the processor.
@@ -140,6 +142,7 @@ mod tests {
         let small = recommend(&cat, &info(0, 8), "vulkan").unwrap();
         assert!(big.size_gb > small.size_gb);
         assert_eq!(model_fit(big.size_gb as f64, big.moe, &info(24, 64), "cuda"), Fit::Gpu);
+        assert!(!recommend(&cat, &info(48, 128), "cuda").unwrap().uncensored, "never recommends an uncensored model");
         assert!(is_moe("Qwen3.6-35B-A3B-Q4_K_M.gguf") && is_moe("x-MoE-y.gguf") && !is_moe("gemma-3-12b.gguf"));
     }
 }

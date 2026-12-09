@@ -274,7 +274,7 @@ impl Lumen {
                             .child(div().flex_1().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(c.name))
                             .when(is_rec, |d| d.child(widgets::chip(t, "Best for this PC", t.accent))),
                     )
-                    .child(div().flex().gap(px(6.)).flex_wrap().child(widgets::chip(t, format!("{:.1} GB", c.size_gb), t.text3)).child(widgets::chip(t, c.tag, t.text2)).child(fit_chip(t, f)).when(c.moe, |d| d.child(widgets::chip(t, "MoE", t.glow))))
+                    .child(div().flex().gap(px(6.)).flex_wrap().child(widgets::chip(t, format!("{:.1} GB", c.size_gb), t.text3)).child(widgets::chip(t, c.tag, t.text2)).child(fit_chip(t, f)).when(c.moe, |d| d.child(widgets::chip(t, "MoE", t.glow))).when(c.uncensored, |d| d.child(widgets::chip(t, "Uncensored", t.warn))))
                     .child(div().text_size(px(12.5)).text_color(t.text2).child(c.desc_en))
                     .child(div().flex().child(if have {
                         widgets::button(SharedString::from(format!("cat-{}", c.id)), "Installed", Kind::Secondary, false, t)
