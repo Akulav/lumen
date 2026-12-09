@@ -7,6 +7,14 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-09
+
+### Added
+- Smaller models for a **16 GB Mac** (and 10–12 GB cards) in Models → Recommended, all 7–8.5 GB so they stay on
+  the GPU: **Gemma 4 12B** (Q5_K_XL, the new pick for a 16 GB Mac, and Q4_K_XL), **LFM2.5 24B-A2B** (MoE, 2B
+  active, very fast), and two uncensored ones: **Gemma 4 12B Uncensored** (HauhauCS) and **Qwen3.5 9B
+  Abliterated** (huihui-ai).
+
 ## [0.25.0] - 2026-12-09
 
 ### Added

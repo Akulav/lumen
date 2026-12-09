@@ -143,6 +143,9 @@ mod tests {
         assert!(big.size_gb > small.size_gb);
         assert_eq!(model_fit(big.size_gb as f64, big.moe, &info(24, 64), "cuda"), Fit::Gpu);
         assert!(!recommend(&cat, &info(48, 128), "cuda").unwrap().uncensored, "never recommends an uncensored model");
+        // a 16 GB Mac: Metal lets the GPU use about two thirds of the memory
+        let mac16 = LlmInfo { vram_total: 10_922 << 20, ram_total: 16 << 30, hw_checked: true, ..Default::default() };
+        assert_eq!(recommend(&cat, &mac16, "metal").unwrap().id, "gemma4-12b-q5kxl");
         assert!(is_moe("Qwen3.6-35B-A3B-Q4_K_M.gguf") && is_moe("x-MoE-y.gguf") && !is_moe("gemma-3-12b.gguf"));
     }
 }
