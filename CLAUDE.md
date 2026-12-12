@@ -19,7 +19,7 @@ The owner wants every change to ship as a release. For **every** change set (fea
      `--target aarch64-apple-darwin -- -D warnings` (both std targets are installed); CI then builds all three
    - `scripts\*.ps1` parse and stay ASCII-only; workflow YAML parses if touched; the setup compiles if
      `src-tauri/installer` changed (`ISCC` is in `%LOCALAPPDATA%\Programs\Inno Setup 6`)
-   - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|settings|about`
+   - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|engine|settings|about`
      opens that page first). Its `LumenData` sits next to the debug exe, so tests never touch a real install
    - backend behaviour reachable without a GPU model (web search, parsing, updater pieces…): call it for real once
 3. Commit as `Release vX.Y.Z: <short summary>`. Pushing (which publishes the release) stays the user's call; Claude's
@@ -131,8 +131,8 @@ src-tauri/installer/         lumen.iss, wizard-*.bmp (Windows setup); Info.plist
 src-tauri/src/
   main.rs       start-up (runtime, hardware, the optional model load), the window, shutdown of child processes
   host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
-  gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs,
-                settings_page.rs (tabs: TABS; + About), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
+  gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs (Models + Engine pages),
+                settings_page.rs (tabs: TABS; engine cards on the Engine page; + About), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
                 icons), theme.rs (AutoNode tokens), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server

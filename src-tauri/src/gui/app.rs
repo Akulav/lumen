@@ -25,6 +25,7 @@ use crate::{commands, models};
 pub enum Page {
     Chat,
     Models,
+    Engine,
     Settings,
     About,
 }
@@ -33,7 +34,6 @@ pub enum Page {
 pub struct OpenChat {
     pub chat: Chat,
     pub messages: Vec<Message>,
-    pub budget: u32,
     pub busy: bool,
     /// messages sent while it was answering, waiting for the model's next step (chat::send queue)
     pub queued: Vec<String>,
@@ -216,9 +216,10 @@ impl Lumen {
             settings,
             app,
         };
-        // (LUMEN_START_PAGE=models|settings|about opens that page first: used for screenshots in testing)
+        // (LUMEN_START_PAGE=models|engine|settings|about opens that page first: used for screenshots in testing)
         me.page = match std::env::var("LUMEN_START_PAGE").as_deref() {
             Ok("models") => Page::Models,
+            Ok("engine") => Page::Engine,
             Ok("settings") => Page::Settings,
             Ok("about") => Page::About,
             _ => Page::Chat,
@@ -319,7 +320,7 @@ impl Lumen {
             tps: l.get("tps").and_then(Value::as_f64).unwrap_or(0.0),
             tool: l.get("tool").filter(|t| !t.is_null()).cloned(),
         });
-        self.open = Some(OpenChat { chat, messages, budget: v["budget"].as_u64().unwrap_or(0) as u32, busy: v["busy"].as_bool().unwrap_or(false), queued: self.st.queued.lock().get(id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default() });
+        self.open = Some(OpenChat { chat, messages, busy: v["busy"].as_bool().unwrap_or(false), queued: self.st.queued.lock().get(id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default() });
         self.confirm = None;
         self.notice = None;
         self.renaming = None;
@@ -373,7 +374,7 @@ impl Lumen {
         // (the 1 s metrics tick only redraws the page that shows it; everything else always redraws)
         let mut redraw = false;
         for ev in batch {
-            redraw |= ev.name != "metrics" || self.page == Page::Models;
+            redraw |= ev.name != "metrics" || self.page == Page::Engine;
             match ev.name.as_str() {
                 "chat-event" => self.on_chat_event(ev.payload, window),
                 "server-status" => {
@@ -537,9 +538,6 @@ impl Lumen {
                 if let Some(u) = p["ctx_used"].as_u64() {
                     open.chat.ctx_used = u as _;
                 }
-                if let Some(b) = p["ctx_budget"].as_u64() {
-                    open.budget = b as u32;
-                }
                 self.live = None;
             }
             "assistant_failed" => self.live = None,
@@ -576,7 +574,6 @@ impl Lumen {
                 if let Ok(v) = commands::get_chat(State(&self.st), chat_id.clone()) {
                     if let Some(o) = self.open.as_mut() {
                         o.messages = serde_json::from_value(v["messages"].clone()).unwrap_or_default();
-                        o.budget = v["budget"].as_u64().unwrap_or(o.budget as u64) as u32;
                         if let Ok(c) = serde_json::from_value(v["chat"].clone()) {
                             o.chat = c;
                         }
@@ -776,7 +773,7 @@ impl Lumen {
                 .on_click(cx.listener(move |me, _, _, cx| {
                     me.page = page;
                     me.page_scroll = ScrollHandle::new();
-                    if page == Page::Models {
+                    if page == Page::Models || page == Page::Engine {
                         me.refresh_models();
                     }
                     if page == Page::Settings {
@@ -883,7 +880,8 @@ impl Lumen {
                     .gap(px(1.))
                     .px(px(8.))
                     .child(nav("nav-chat", "chat", "Chat", Page::Chat, self, cx))
-                    .child(nav("nav-models", "cube", "Models & engine", Page::Models, self, cx))
+                    .child(nav("nav-models", "cube", "Models", Page::Models, self, cx))
+                    .child(nav("nav-engine", "server", "Engine", Page::Engine, self, cx))
                     .child(nav("nav-settings", "gear", "Settings", Page::Settings, self, cx))
                     .child(nav("nav-about", "sparkle", "About & updates", Page::About, self, cx)),
             )
@@ -915,7 +913,8 @@ impl Lumen {
                     .border_color(t.line)
                     .cursor_pointer()
                     .on_click(cx.listener(|me, _, _, cx| {
-                        me.page = Page::Models;
+                        me.page = Page::Engine;
+                        me.page_scroll = ScrollHandle::new();
                         me.refresh_models();
                         cx.notify();
                     }))
@@ -1053,6 +1052,7 @@ impl Render for Lumen {
         let page = match self.page {
             Page::Chat => self.render_chat(window, cx).into_any_element(),
             Page::Models => self.render_models(window, cx).into_any_element(),
+            Page::Engine => self.render_engine_page(window, cx).into_any_element(),
             Page::Settings => self.render_settings(window, cx).into_any_element(),
             Page::About => self.render_about(window, cx).into_any_element(),
         };

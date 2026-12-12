@@ -1,5 +1,6 @@
-//! Models & engine: the engine's state and live numbers, the hardware and backend, installed models,
-//! downloads, the curated catalog (with how well each runs here) and Hugging Face search.
+//! Two pages. Models: downloads, installed models, the curated catalog (with how well each runs here) and
+//! Hugging Face search. Engine: llama-server's state and live numbers, the hardware and backend, how models
+//! load (context size, KV cache, MoE) and the engine log.
 
 use gpui::{div, prelude::*, px, Context, FontWeight, SharedString, Window};
 
@@ -20,14 +21,49 @@ impl Lumen {
                 .w(px(widgets::page_width(window, 1100.)))
                 .flex_none()
                 .p(px(28.))
-                .child(widgets::page_header(t, "Models & engine", "Models", "Download, load and switch the models that run on this computer."))
-                .child(self.render_engine(cx))
+                .child(widgets::page_header(t, "Models", "Models", "Download, load and switch the models that run on this computer."))
                 .when(!self.downloads.is_empty(), |d| d.child(self.render_downloads(cx)))
                 .child(self.render_installed(cx))
                 .child(self.render_catalog(cx))
-                .child(self.render_hf(window, cx))
+                .child(self.render_hf(window, cx)),
+        )
+    }
+
+    pub fn render_engine_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let settings = self.settings_cards("engine", window, cx);
+        div().id("engine-page").size_full().overflow_y_scroll().flex().flex_col().items_center().track_scroll(&self.page_scroll).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .w(px(widgets::page_width(window, 1100.)))
+                .flex_none()
+                .p(px(28.))
+                .child(widgets::page_header(t, "Engine", "Engine", "llama.cpp runs the models: its state, the hardware it uses and how models load."))
+                .child(self.render_engine(cx))
+                .children(settings)
                 .child(self.render_logs(cx)),
         )
+    }
+
+    /// Loads the current model again so a changed engine setting (context size, KV cache, MoE) takes effect.
+    pub fn reload_for_engine(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.info.model.clone().filter(|_| self.info.state == "ready") else {
+            return;
+        };
+        if !self.st.generations.lock().is_empty() {
+            self.toast("A reply is running: the change applies the next time the model loads.", true);
+            return;
+        }
+        self.toast("Loading the model again with the new setting…", false);
+        let app = self.app.clone();
+        self.run(cx, async move { commands::load_model(app, model).await }, |me, r, _| {
+            if let Err(e) = r {
+                me.toast(e, true);
+            }
+            me.refresh_models();
+        });
     }
 
     fn render_engine(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -84,7 +120,7 @@ impl Lumen {
                     .gap(px(24.))
                     .child(stat("Speed now", m["tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
                     .child(stat("Average speed", m["avg_tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
-                    .child(stat("Context", if i.n_ctx > 0 { format!("{} tokens", widgets::fmt_k(i.n_ctx as u64)) } else { "—".into() }))
+                    .child(stat("Context", if i.n_ctx > 0 { format!("{} tokens", widgets::fmt_ctx(i.n_ctx)) } else { "—".into() }))
                     .child(stat("VRAM", if vram_total > 0.0 { format!("{:.1} / {:.1} GB", gib(vram), gib(vram_total)) } else { "—".into() }))
                     .child(stat("Engine RAM", m["ram"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{:.1} GB", gib(x))).unwrap_or("—".into())))
                     .child(stat("GPU / CPU load", format!("{:.0}% / {:.0}%", m["gpu"].as_f64().unwrap_or(0.0), m["cpu"].as_f64().unwrap_or(0.0)))),
@@ -196,7 +232,7 @@ impl Lumen {
                                     .child(widgets::chip(t, widgets::fmt_bytes(size), t.text3))
                                     .child(fit_chip(t, f))
                                     .when(vision, |d| d.child(widgets::chip(t, "Vision", t.accent)))
-                                    .when(active && info.state == "ready", |d| d.child(widgets::chip(t, format!("Active · {} ctx", widgets::fmt_k(info.n_ctx as u64)), t.good)))
+                                    .when(active && info.state == "ready", |d| d.child(widgets::chip(t, format!("Active · {} ctx", widgets::fmt_ctx(info.n_ctx)), t.good)))
                                     .when(loading, |d| d.child(widgets::chip(t, "Loading…", t.warn))),
                             ),
                     )

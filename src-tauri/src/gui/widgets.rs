@@ -990,6 +990,18 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+/// Context sizes in tokens, in the same "k" (1024) the choices use: 65536 → "64k", 5000 → "4.9k".
+pub fn fmt_ctx(n: u32) -> String {
+    let k = n as f64 / 1024.0;
+    if n < 1024 {
+        n.to_string()
+    } else if k < 10.0 {
+        format!("{k:.1}k")
+    } else {
+        format!("{k:.0}k")
+    }
+}
+
 pub fn fmt_k(n: u64) -> String {
     if n >= 10_000 {
         format!("{:.0}k", n as f64 / 1000.0)
@@ -1003,6 +1015,15 @@ pub fn fmt_k(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_sizes_use_the_choices_k() {
+        assert_eq!(fmt_ctx(131072), "128k");
+        assert_eq!(fmt_ctx(65536), "64k");
+        assert_eq!(fmt_ctx(40960), "40k");
+        assert_eq!(fmt_ctx(5000), "4.9k");
+        assert_eq!(fmt_ctx(512), "512");
+    }
 
     fn key(k: &str, ch: Option<&str>, ctrl: bool, shift: bool) -> Keystroke {
         Keystroke { modifiers: gpui::Modifiers { control: ctrl, shift, ..Default::default() }, key: k.into(), key_char: ch.map(str::to_string) }

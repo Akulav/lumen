@@ -33,7 +33,7 @@ impl Lumen {
             return;
         }
         if self.info.state != "ready" && self.info.state != "starting" && self.info.model.is_none() && self.st.settings.read().last_model.is_none() {
-            self.toast("Load a model first (Models & engine).", true);
+            self.toast("Load a model first (Models).", true);
             return;
         }
         let chat_id = o.chat.id.clone();
@@ -86,9 +86,13 @@ impl Lumen {
         let Some(o) = &self.open else {
             return div().h(px(56.)).border_b_1().border_color(t.line);
         };
-        let budget = o.budget.max(1);
+        // (worked out on every draw: a model loaded with another context size changes it for every chat)
+        let known = crate::chat::known_budget(&self.st, &o.chat);
+        let budget = known.max(1);
         let used = o.chat.ctx_used;
         let limit = o.chat.ctx_limit;
+        // the model's own window (loaded, or the last one): a chat's limit above it needs a reload with more
+        let window_now = { let n = self.st.info.read().n_ctx; if n > 0 { n } else { self.st.settings.read().last_n_ctx } };
         let frac = used as f32 / budget as f32;
         let assistants = self.settings.assistants.clone();
         let current = o.chat.assistant_id.as_ref().and_then(|id| assistants.iter().find(|a| &a.id == id)).map(|a| a.name.clone()).unwrap_or("Default assistant".into());
@@ -280,7 +284,7 @@ impl Lumen {
             .child(
                 div()
                     .id("ctx-meter")
-                    .w(px(160.))
+                    .w(px(196.))
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -289,8 +293,9 @@ impl Lumen {
                     .tooltip(widgets::tip(
                         vec![
                             "Context used".into(),
-                            format!("{} of {} tokens. Older messages are compressed automatically near the limit.", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64)),
-                            format!("This chat's limit: {}. Click to change (Auto → 8k → 16k → 32k → 64k).", if limit == 0 { "Auto (the model's window)".to_string() } else { widgets::fmt_k(limit as u64) }),
+                            format!("{} of {} tokens. Older messages are compressed automatically near the limit.", widgets::fmt_ctx(used), widgets::fmt_ctx(budget)),
+                            format!("This chat's limit: {}. Click to change (Auto → 8k → 16k → 32k → 64k → 128k).", if limit == 0 { "Auto (the model's window)".to_string() } else { widgets::fmt_ctx(limit) }),
+                            "A limit above the model's window loads the model again with that context size.".into(),
                         ],
                         t.dark,
                     ))
@@ -300,14 +305,25 @@ impl Lumen {
                             8192 => 16384,
                             16384 => 32768,
                             32768 => 65536,
+                            65536 => 131072,
                             _ => 0,
                         };
                         let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
                         match commands::set_chat_limit(State(&me.st), id, next) {
-                            Ok(b) => {
+                            Ok(_) => {
                                 if let Some(o) = me.open.as_mut() {
                                     o.chat.ctx_limit = next;
-                                    o.budget = b;
+                                }
+                                // the model's window is smaller than the new limit: give the engine that context size
+                                // and load the model again, so the limit is real and not just a number
+                                if next > window_now && next > me.settings.ctx_size {
+                                    me.settings.ctx_size = next;
+                                    me.save_settings(cx);
+                                    if me.info.state == "ready" {
+                                        me.reload_for_engine(cx);
+                                    } else {
+                                        me.toast(format!("Context size {}: applies when the model loads.", widgets::fmt_ctx(next)), false);
+                                    }
                                 }
                             }
                             Err(e) => me.toast(e, true),
@@ -322,9 +338,11 @@ impl Lumen {
                             .gap(px(6.))
                             .text_size(px(11.))
                             .text_color(t.text3)
+                            .whitespace_nowrap()
                             .child(
                                 div()
                                     .flex()
+                                    .flex_none()
                                     .items_center()
                                     .gap(px(4.))
                                     .child("Context")
@@ -336,11 +354,11 @@ impl Lumen {
                                             .bg(if limit == 0 { t.accent_soft } else { t.surface3 })
                                             .text_color(if limit == 0 { t.accent } else { t.text2 })
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(if limit == 0 { "AUTO".to_string() } else { format!("{}k MAX", limit / 1024) }),
+                                            .child(if limit == 0 { "AUTO".to_string() } else { format!("{} MAX", widgets::fmt_ctx(limit)) }),
                                     ),
                             )
                             // (before any model was loaded the window's size isn't known yet)
-                            .child(if o.budget <= 1 { "no model yet".to_string() } else { format!("{} / {}", widgets::fmt_k(used as u64), widgets::fmt_k(budget as u64)) }),
+                            .child(div().flex_none().child(if known == 0 { "no model yet".to_string() } else { format!("{} / {}", widgets::fmt_ctx(used), widgets::fmt_ctx(budget)) })),
                     )
                     .child(widgets::bar(t, frac, meter_color)),
             )

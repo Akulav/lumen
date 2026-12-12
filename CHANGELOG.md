@@ -7,6 +7,24 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-12
+
+### Changed
+- **Models and Engine are two pages**: Models has downloads, installed models, recommendations and Hugging Face
+  search; Engine has llama-server's state and live numbers, the hardware and backend, how models load (moved here from
+  Settings: loading, idle unload, context size, KV cache, MoE layers) and the engine log.
+- Changing the context size, KV cache precision or MoE layers loads a loaded model again, so the change takes effect
+  at once instead of "the next time a model loads".
+- A chat's context limit above the model's window (the meter now goes Auto → 8k → 16k → 32k → 64k → 128k) raises the
+  engine's context size and loads the model again with it; before, the limit only changed its label.
+
+### Fixed
+- The context meter showed the total the chat had when it was opened: after a model loaded with another context
+  size, and in a reused empty "New chat", it kept the old one. It now always shows the current window.
+- The context meter's text no longer runs past its edge, and its numbers use the same "k" as the choices (64k, not
+  66k).
+- A fixed context size that doesn't fit the graphics memory retries with 8k, like Auto already did.
+
 ## [0.27.0] - 2026-12-09
 
 ### Changed

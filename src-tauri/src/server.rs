@@ -381,9 +381,10 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
             Ok(()) => break (child, pid),
             Err(e) => {
                 let _ = child.start_kill();
-                // Another program (a game, a second model) took VRAM after --fit measured it, so the KV cache
-                // didn't fit: once, with the automatic context, try again with a small context.
-                if attempt == 0 && settings.ctx_size == 0 && is_out_of_memory(&e.to_string()) {
+                // Another program (a game, a second model) took VRAM after --fit measured it, or the chosen
+                // context size is more than the card holds, so the KV cache didn't fit: once, try again with a
+                // small context (the later --ctx-size wins).
+                if attempt == 0 && (settings.ctx_size == 0 || settings.ctx_size > RETRY_CTX) && is_out_of_memory(&e.to_string()) {
                     attempt += 1;
                     let _ = child.wait().await;
                     state.log("[lumen] out of VRAM while loading: retrying with an 8k context".to_string());
