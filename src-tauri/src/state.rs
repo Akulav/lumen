@@ -520,6 +520,10 @@ impl Settings {
                 a.instructions = f.instructions.clone();
             }
         }
+        // an image model that left the catalog (Illustrious XL 2.0 in 1.0) falls back to the default one
+        if !crate::imagegen::catalog().iter().any(|m| m.id == self.image_model) {
+            self.image_model = Settings::default().image_model;
+        }
     }
 }
 
@@ -568,6 +572,13 @@ mod tests {
         assert_eq!(s.assistants[1].instructions, "Romanian to English");
         assert!(default_assistants().iter().any(|a| a.id == "secretary"));
         assert!(!serde_json::to_string(&s).unwrap().contains("reply_lang"));
+        // an image model no longer in the catalog falls back to the default
+        let mut s: Settings = serde_json::from_str(r#"{"image_model": "illustrious-xl-2.0"}"#).unwrap();
+        s.upgrade();
+        assert_eq!(s.image_model, Settings::default().image_model);
+        let mut s: Settings = serde_json::from_str(r#"{"image_model": "realvisxl-5"}"#).unwrap();
+        s.upgrade();
+        assert_eq!(s.image_model, "realvisxl-5");
     }
 
     /// Log lines reach LumenData/logs/lumen.log, not just the in-memory ring.
@@ -576,7 +587,10 @@ mod tests {
         let state = AppState::new().unwrap();
         let marker = format!("[llm] test line {}", new_id());
         push_log(&state.logs, marker.clone());
-        let text = std::fs::read_to_string(state.paths.root.join("logs").join("lumen.log")).unwrap();
+        // (read as bytes: another test may be halfway through writing a "…" at the end; and its lines may have
+        // rotated the file to lumen.old.log in between)
+        let logs = state.paths.root.join("logs");
+        let text = ["lumen.log", "lumen.old.log"].iter().filter_map(|f| std::fs::read(logs.join(f)).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<Vec<_>>().join("\n");
         let line = text.lines().find(|l| l.ends_with(&marker)).expect("line in the log file");
         println!("{line}");
         assert!(line.len() > marker.len() + 18, "has a timestamp");

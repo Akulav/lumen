@@ -197,13 +197,24 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
 /// Replaces the runtime with the newest build (stops the servers first, reloads the model after).
 /// Returns the installed version.
 pub async fn update(app: &AppHandle) -> Result<String> {
+    static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_busy) = BUSY.try_lock() else {
+        return Err(anyhow!("llama.cpp is already being updated"));
+    };
     let state = app.state::<Arc<AppState>>().inner().clone();
     let backend = effective_backend(&state.settings.read().backend);
+    // download and unpack while the model keeps answering; it only stops for the swap
+    let staged = fetch(app, &backend).await?;
+    if !state.generations.lock().is_empty() {
+        staged.discard();
+        return Err(anyhow!("A reply is still running. Update llama.cpp when it has finished."));
+    }
     let model = state.info.read().model.clone();
     // the runtime folder is replaced, so both servers must release their exe first
+    crate::chat::stop_all(&state);
     crate::server::stop_all(app).await;
     crate::server::stop_llm(app).await; // resets the status shown in the UI
-    ensure(app, &backend, true).await?;
+    place(&state, &backend, staged)?;
     let version = installed_version(&state, &backend);
     crate::updater::runtime_updated(app, version.clone());
     if let Some(m) = model {
@@ -215,6 +226,24 @@ pub async fn update(app: &AppHandle) -> Result<String> {
     Ok(version.unwrap_or_default())
 }
 
+/// A downloaded and unpacked llama.cpp build, not yet in place.
+struct Staged {
+    root: PathBuf,
+    staging: PathBuf,
+    files: Vec<PathBuf>,
+    tag: String,
+    name: String,
+}
+
+impl Staged {
+    fn discard(self) {
+        let _ = std::fs::remove_dir_all(&self.staging);
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// Download (or update) the llama.cpp build for the chosen backend.
 pub async fn ensure(app: &AppHandle, backend: &str, force: bool) -> Result<PathBuf> {
     let state = app.state::<Arc<AppState>>();
@@ -223,6 +252,14 @@ pub async fn ensure(app: &AppHandle, backend: &str, force: bool) -> Result<PathB
     if exe.exists() && !force {
         return Ok(exe);
     }
+    let staged = fetch(app, backend).await?;
+    place(&state, backend, staged)?;
+    Ok(exe)
+}
+
+/// Downloads the newest build for `backend` (SHA-256 checked) and unpacks it next to the runtime folders.
+async fn fetch(app: &AppHandle, backend: &str) -> Result<Staged> {
+    let state = app.state::<Arc<AppState>>();
     state.log(format!("[runtime] fetching llama.cpp ({backend}) release list"));
     let Release { tag, url, name, sha256, cudart } = latest_release(&state, backend).await?;
 
@@ -231,35 +268,59 @@ pub async fn ensure(app: &AppHandle, backend: &str, force: bool) -> Result<PathB
     crate::download::download(app, "runtime", &format!("llama.cpp {tag} ({backend})"), &url, &tmp_zip, Some(&sha256), cancel.clone())
         .await
         .context("downloading llama.cpp")?;
+    let mut files = vec![tmp_zip.clone()];
     let tmp_cudart = match &cudart {
         Some((url, name, sha)) => {
             let path = state.paths.runtime.join(name);
             crate::download::download(app, "runtime", "NVIDIA CUDA runtime", url, &path, Some(sha), cancel)
                 .await
                 .context("downloading the CUDA runtime")?;
+            files.push(path.clone());
             Some(path)
         }
         None => None,
     };
-
-    let dir = runtime_dir(&state, backend);
     let staging = state.paths.runtime.join(format!("staging-{backend}"));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
-    let root = {
-        let (archive, cudart, staging) = (tmp_zip.clone(), tmp_cudart.clone(), staging.clone());
-        tokio::task::spawn_blocking(move || unpack_build(&archive, cudart.as_deref(), &staging)).await??
+    let unpacked = {
+        let (archive, cudart, staging) = (tmp_zip, tmp_cudart, staging.clone());
+        tokio::task::spawn_blocking(move || unpack_build(&archive, cudart.as_deref(), &staging)).await?
     };
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&root, &dir).or_else(|_| copy_dir(&root, &dir))?;
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_file(&tmp_zip);
-    if let Some(c) = tmp_cudart {
-        let _ = std::fs::remove_file(c);
+    let staged = Staged { root: PathBuf::new(), staging, files, tag, name };
+    match unpacked {
+        Ok(root) => Ok(Staged { root, ..staged }),
+        Err(err) => {
+            staged.discard();
+            Err(err)
+        }
     }
+}
+
+/// Moves a staged build into the backend's runtime folder (llama-server must not be running from it).
+fn place(state: &AppState, backend: &str, staged: Staged) -> Result<()> {
+    let dir = runtime_dir(state, backend);
+    // the old build is set aside first and comes back if the new one can't be put in place
+    let old = dir.with_extension("old");
+    let _ = std::fs::remove_dir_all(&old);
+    let kept = dir.exists() && std::fs::rename(&dir, &old).is_ok();
+    if !kept {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let moved = std::fs::rename(&staged.root, &dir).or_else(|_| copy_dir(&staged.root, &dir));
+    let (tag, name) = (staged.tag.clone(), staged.name.clone());
+    staged.discard();
+    if let Err(err) = moved {
+        if kept {
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::rename(&old, &dir);
+        }
+        return Err(err.into());
+    }
+    let _ = std::fs::remove_dir_all(&old);
     std::fs::write(dir.join("version.txt"), &tag)?;
     state.log(format!("[runtime] installed llama.cpp {tag} ({name})"));
-    Ok(dir.join(SERVER))
+    Ok(())
 }
 
 /// Unpacks a build (and NVIDIA's runtime libraries, for CUDA) under `staging`; returns the folder that holds
@@ -523,6 +584,31 @@ mod tests {
             }
             assert!(pick_release(&unsigned, "vulkan").is_none());
         }
+    }
+
+    /// The update path for real (CPU build, test LumenData): download and unpack beside the old build, swap,
+    /// leave no staging or `.old` folder behind, and refuse a second update while one runs.
+    #[test]
+    #[ignore]
+    fn live_runtime_update() {
+        let state = Arc::new(AppState::new().unwrap());
+        state.settings.write().backend = "cpu".into();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::host::AppHandle::new(state.clone(), tx);
+        crate::host::async_runtime::block_on(async {
+            ensure(&app, "cpu", false).await.unwrap();
+            let (a, b) = tokio::join!(update(&app), async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                update(&app).await
+            });
+            let v = a.unwrap();
+            assert!(b.unwrap_err().to_string().contains("already"));
+            assert_eq!(installed_version(&state, "cpu").as_deref(), Some(v.as_str()));
+        });
+        let dir = runtime_dir(&state, "cpu");
+        assert!(dir.join(SERVER).exists());
+        assert!(!dir.with_extension("old").exists());
+        assert!(!state.paths.runtime.join("staging-cpu").exists());
     }
 
     /// Real CUDA 12 install from GitHub's newest release (~650 MB on Windows, ~750 MB on Linux; kept in

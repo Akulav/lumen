@@ -7,6 +7,29 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
+Lumen 1.0: local chat, models, engine, images, tools and updates on Windows, Linux and macOS, polished and checked
+page by page.
+
+### Changed
+- **Update llama.cpp only when there is something to update**: the button appears in About & updates and on the
+  Engine page (as "Update to b…") only once the update check found a newer build.
+- **Safer llama.cpp update**: the new build downloads and unpacks while the model keeps answering; the model stops only
+  for the swap and loads again right after. It waits for a running reply instead of cutting it off, a second click
+  while it runs is ignored, and if the new build can't be put in place the old one comes back.
+- Settings → Assistants: every row lines up top to bottom (the "Default" button is as wide as "Make default").
+- Settings → Images: the quality slider's names sit under their dots.
+- Settings → Web & tools: the MCP buttons get their own row, so the card's title no longer squeezes into three lines.
+- Settings → Local API: the "Enable" switch lines up with its label, which now says what Off means.
+
+### Removed
+- Illustrious XL 2.0 from the image models. If it was your image model, Lumen switches to JANKU v7.77; a downloaded
+  file stays in `LumenData/imagegen/checkpoints` until you delete it.
+
+### Fixed
+- A test of the log file failed now and then: it read the file while another test was halfway through writing a line.
+
 ## [0.29.0] - 2026-12-12
 
 ### Changed

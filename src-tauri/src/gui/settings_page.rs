@@ -327,13 +327,16 @@ impl Lumen {
                         let id = a.id.clone().filter(|id| s.assistants.iter().any(|x| &x.id == id));
                         let is_default = id.is_some() && id == s.default_assistant;
                         widgets::icon_button(("as-default", i), "check", if is_default { "Default" } else { "Make default" }, if is_default { Kind::Primary } else { Kind::Ghost }, id.is_some(), t)
+                            // (one width for both labels, so every row's chevron and chip line up)
+                            .w(px(136.))
                             .tooltip(widgets::tip(vec![if is_default { "New chats start with this assistant. Click to go back to Lumen's own." } else { "Start every new chat with this assistant" }.into()], t.dark))
                             .on_click(cx.listener(move |me, _, _, cx| {
                                 cx.stop_propagation();
                                 me.settings.default_assistant = if is_default { None } else { id.clone() };
                                 me.save_settings(cx);
                             }))
-                    })                    .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                    })
+                    .child(widgets::icon_button(("as-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove this assistant".into(), "Saved with Save changes".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
                         cx.stop_propagation();
                         if i < me.assistant_edits.len() {
                             me.assistant_edits.remove(i);
@@ -458,13 +461,16 @@ impl Lumen {
                 let base = crate::imagegen::quality(q);
                 let (w, h) = crate::imagegen::dimensions("square", base.base);
                 let size_note = if base.hires > 0.0 { format!("{}×{} upscaled to {}×{}", w, h, (w as f32 * base.hires) as u32, (h as f32 * base.hires) as u32) } else { format!("{w}×{h} (portrait/landscape at about the same pixel count)") };
+                // five equal columns, each with its dot and name centred; the track joins the dots' centres
                 let slider = div().w_full().flex().children((1..=5u8).map(|stop| {
                     let filled = stop <= q;
+                    let half = |on: bool, show: bool| div().flex_1().h(px(4.)).when(show, |d| d.bg(if on { t.accent } else { t.line2 }));
                     div()
                         .id(("img-q", stop as usize))
                         .flex_1()
                         .flex()
                         .flex_col()
+                        .items_center()
                         .gap(px(8.))
                         .cursor_pointer()
                         .on_click(cx.listener(move |me, _, _, cx| {
@@ -473,12 +479,14 @@ impl Lumen {
                         }))
                         .child(
                             div()
+                                .w_full()
                                 .relative()
                                 .h(px(16.))
                                 .flex()
                                 .items_center()
-                                .child(div().w_full().h(px(4.)).bg(if filled { t.accent } else { t.line2 }))
-                                .child(div().absolute().left(px(0.)).size(px(if stop == q { 16. } else { 10. })).rounded_full().bg(if filled { t.accent } else { t.line2 }).border_2().border_color(t.surface)),
+                                .child(half(filled, stop > 1))
+                                .child(half(stop < q, stop < 5))
+                                .child(div().absolute().size_full().flex().items_center().justify_center().child(div().size(px(if stop == q { 16. } else { 10. })).rounded_full().bg(if filled { t.accent } else { t.line2 }).border_2().border_color(t.surface))),
                         )
                         .child(div().text_size(px(11.5)).text_color(if stop == q { t.text } else { t.text3 }).whitespace_nowrap().child(crate::imagegen::QUALITY_NAMES[stop as usize - 1].split(" (").next().unwrap_or_default()))
                 }));
@@ -530,18 +538,13 @@ impl Lumen {
             "tools" => {
                 let live: Vec<Value> = self.mcp["servers"].as_array().or(self.mcp.as_array()).cloned().unwrap_or_default();
                 let saved = !mcp::parse_config(&s.mcp_config).unwrap_or_default().is_empty();
-                let mut mcp_card = widgets::card(t).child(
+                // (the buttons get their own row: in a half-width card they squeezed the title)
+                let mut mcp_card = widgets::card(t).child(widgets::section_title(t, "plug", "MCP servers", "Programs or addresses that give the model more tools")).child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from MCP servers")))
-                        .child(widgets::icon_button("mcp-paste", "clip", "Paste config", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Add servers from the clipboard".into(), "Copy an {\"mcpServers\": …} block from a server's README first".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| me.paste_mcp(cx))))
-                        .child(widgets::icon_button("mcp-re", "refresh", "", Kind::Ghost, saved, t).tooltip(widgets::tip(vec!["Reconnect".into(), "Start the saved servers again".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
-                            commands::mcp_reconnect(me.app.clone(), State(&me.st));
-                            me.toast("Reconnecting to the MCP servers…", false);
-                            cx.notify();
-                        })))
                         .child(widgets::icon_button("mcp-add", "plus", "Add server", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| {
                             for m in me.mcp_edits.iter_mut() {
                                 m.open = false;
@@ -550,6 +553,12 @@ impl Lumen {
                             window.focus(&m.name.focus);
                             me.mcp_edits.push(m);
                             me.settings_dirty = true;
+                            cx.notify();
+                        })))
+                        .child(widgets::icon_button("mcp-paste", "clip", "Paste config", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Add servers from the clipboard".into(), "Copy an {\"mcpServers\": …} block from a server's README first".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| me.paste_mcp(cx))))
+                        .child(widgets::icon_button("mcp-re", "refresh", "", Kind::Ghost, saved, t).tooltip(widgets::tip(vec!["Reconnect".into(), "Start the saved servers again".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            commands::mcp_reconnect(me.app.clone(), State(&me.st));
+                            me.toast("Reconnecting to the MCP servers…", false);
                             cx.notify();
                         }))),
                 );
@@ -697,7 +706,7 @@ impl Lumen {
             }
             "api" => vec![widgets::card(t)
                 .child(widgets::section_title(t, "plug", "Local API", "An OpenAI-compatible endpoint for other programs"))
-                .child(switch!("api-on", api_enabled, "Enable the local API", self.api_line.clone()))
+                .child(switch!("api-on", api_enabled, "Enable the local API", if self.api_line.is_empty() { "Off: other programs can't reach Lumen's model".to_string() } else { self.api_line.clone() }))
                 .child(switch!("api-lan", api_lan, "Allow other devices on the network", "Needs an API key; off: only this computer"))
                 .child(div().flex().gap(px(12.)).child(div().w(px(140.)).child(field!("Port", self.boxed_field("api_port", window)))).child(div().flex_1().min_w(px(0.)).child(field!("API key", self.boxed_field("api_key", window)))))
                 .child(note("Port and key apply with Save changes."))
@@ -858,7 +867,12 @@ impl Lumen {
                         Some(r) => format!("llama.cpp {r} is available (installed: {runtime})."),
                         None => format!("llama.cpp {runtime}"),
                     }))
-                    .child(widgets::icon_button("about-rt-update", "download", "Update llama.cpp", if u.runtime.is_some() { Kind::Primary } else { Kind::Secondary }, true, t).on_click(cx.listener(|me, _, _, cx| me.update_llama(cx)))),
+                    .when(u.runtime.is_some(), |d| {
+                        d.child(
+                            widgets::icon_button("about-rt-update", "download", if self.llama_updating { "Updating…" } else { "Update llama.cpp" }, Kind::Primary, !self.llama_updating, t)
+                                .on_click(cx.listener(|me, _, _, cx| me.update_llama(cx))),
+                        )
+                    }),
             );
             if !u.error.is_empty() {
                 c = c.child(div().text_size(px(12.5)).text_color(t.bad).child(u.error.clone()));

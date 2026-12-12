@@ -90,6 +90,9 @@ The owner wants every change to ship as a release. For **every** change set (fea
   removed at next start; rolled back on failure), detach. Both relaunch via `sh -c 'sleep 2;
   …'` (macOS: `open -n` the app; the single-instance check, `gui/single_instance.rs`, would hand an earlier start to the old copy). A copy built here (`…/target/…` or `<repo>/dist/…`)
   never updates itself (`self_built`). Nothing installs without the user confirming in the window.
+  llama.cpp (`runtime::update`, offered in About and on Engine only when the check found a newer build): download and
+  unpack while the model runs, refuse while a reply runs, then stop, swap (old build kept as `llama-<backend>.old`
+  until the new one is in place) and reload; one update at a time.
 
 ## Platform code
 - `mod platform` = `win.rs` on Windows, `unix.rs` elsewhere (same functions): `Job` (Windows job object; Linux uses

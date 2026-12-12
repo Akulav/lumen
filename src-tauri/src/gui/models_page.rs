@@ -132,7 +132,13 @@ impl Lumen {
                     .text_size(px(12.))
                     .text_color(t.text3)
                     .child(format!("llama.cpp {runtime}"))
-                    .child(widgets::button("rt-update", "Update llama.cpp", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, cx| me.update_llama(cx))))
+                    .when_some(self.updates.runtime.clone(), |d, r| {
+                        d.child(
+                            widgets::button("rt-update", if self.llama_updating { "Updating…".to_string() } else { format!("Update to {r}") }, Kind::Primary, !self.llama_updating, t)
+                                .h(px(28.))
+                                .on_click(cx.listener(|me, _, _, cx| me.update_llama(cx))),
+                        )
+                    })
                     .child(widgets::button("open-logs", "Logs folder", Kind::Ghost, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, _| {
                         let _ = commands::open_path(me.st.paths.root.join("logs").to_string_lossy().into_owned());
                     }))),
@@ -141,15 +147,24 @@ impl Lumen {
 
     /// Downloads the newest llama.cpp build for the backend (Engine page and About).
     pub fn update_llama(&mut self, cx: &mut Context<Self>) {
+        if self.llama_updating {
+            return;
+        }
+        self.llama_updating = true;
         let app = self.app.clone();
-        self.toast("Updating llama.cpp…", false);
+        self.toast("Downloading llama.cpp… the model keeps running until it is ready.", false);
+        cx.notify();
         self.run(cx, async move { commands::update_runtime(app).await }, |me, r, _| match r {
             Ok(v) => {
+                me.llama_updating = false;
                 me.st.updates.write().runtime = None;
                 me.updates = me.st.updates.read().clone();
                 me.toast(format!("llama.cpp {v} installed"), false)
             }
-            Err(e) => me.toast(e, true),
+            Err(e) => {
+                me.llama_updating = false;
+                me.toast(e, true)
+            }
         });
     }
 

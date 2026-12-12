@@ -775,6 +775,7 @@ pub fn toggle_pill(id: impl Into<gpui::ElementId>, name: &'static str, label: im
 
 /// A switch with its label and a note, for Settings.
 pub fn switch_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, note: impl Into<SharedString>, on: bool, t: Theme) -> Stateful<Div> {
+    let note: SharedString = note.into();
     let knob = div().size(px(16.)).rounded(px(8.)).bg(rgb(0xffffff));
     let track = div()
         .w(px(36.))
@@ -800,7 +801,8 @@ pub fn switch_row(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>
                 .flex_1()
                 .min_w(px(0.))
                 .child(div().text_size(px(13.5)).child(label.into()))
-                .child(div().text_size(px(12.)).text_color(t.text3).child(note.into())),
+                // (no empty line under a label without a note: it pushed the label above the switch's middle)
+                .when(!note.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(note))),
         )
         .child(track)
 }

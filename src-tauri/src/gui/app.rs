@@ -126,6 +126,8 @@ pub struct Lumen {
     pub settings_tab: &'static str,
 
     pub updates: UpdateInfo,
+    /// llama.cpp is being downloaded/replaced (About, Engine page)
+    pub llama_updating: bool,
     pub version: String,
     pub toasts: Vec<Toast>,
     pub confirm_delete: Option<(String, String)>,
@@ -208,6 +210,7 @@ impl Lumen {
             settings_dirty: false,
             settings_tab: "chat",
             updates: st.updates.read().clone(),
+            llama_updating: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
             toasts: Vec::new(),
             confirm_delete: None,
