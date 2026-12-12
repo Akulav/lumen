@@ -216,12 +216,17 @@ impl Lumen {
             settings,
             app,
         };
-        // (LUMEN_START_PAGE=models|engine|settings|about opens that page first: used for screenshots in testing)
-        me.page = match std::env::var("LUMEN_START_PAGE").as_deref() {
-            Ok("models") => Page::Models,
-            Ok("engine") => Page::Engine,
-            Ok("settings") => Page::Settings,
-            Ok("about") => Page::About,
+        // (LUMEN_START_PAGE=models|engine|settings[:tab]|about opens that page first: used for screenshots in testing)
+        let start = std::env::var("LUMEN_START_PAGE").unwrap_or_default();
+        let (start, tab) = start.split_once(':').unwrap_or((start.as_str(), ""));
+        if let Some(&(key, _, _)) = super::settings_page::TABS.iter().find(|(k, _, _)| *k == tab) {
+            me.settings_tab = key;
+        }
+        me.page = match start {
+            "models" => Page::Models,
+            "engine" => Page::Engine,
+            "settings" => Page::Settings,
+            "about" => Page::About,
             _ => Page::Chat,
         };
         window.focus(&me.composer.focus);

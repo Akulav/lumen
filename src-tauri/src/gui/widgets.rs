@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, AnyView, App, AssetSource, Context, Div, FocusHandle,
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, AnyElement, AnyView, App, AssetSource, Context, Div, FocusHandle,
     FontWeight, HighlightStyle, Keystroke, Rgba, ScrollHandle, SharedString, Stateful, StyledText, TextLayout, Window,
 };
 
@@ -849,7 +849,8 @@ pub fn section_title(t: Theme, name: &'static str, title: impl Into<SharedString
                 .flex_1()
                 .min_w(px(0.))
                 .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
-                .child(div().text_size(px(12.)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub.into())),
+                // (wraps: a card beside another is narrower than the page)
+                .child(div().text_size(px(12.)).text_color(t.text3).child(sub.into())),
         )
 }
 
@@ -974,6 +975,22 @@ pub fn tip(lines: Vec<String>, dark: bool) -> impl Fn(&mut Window, &mut App) -> 
 /// A page column's exact width: the room next to the sidebar (272 px), at most `max`. An exact width, not
 /// w_full + max_w: with max_w GPUI measured wrapped text against the wider page first and kept that shorter
 /// height, so the end of a long page could not be scrolled to.
+/// Cards on a grid of `cols` equal columns that fills the width. `spans` gives each card its (columns, rows), in
+/// order; cards past the list take a whole row. Cards in a row are as tall as the tallest and a card spanning two
+/// rows is as tall as both, so tops and bottoms line up. `stack` (a narrow page) puts every card in a row of its own.
+pub fn card_grid(cards: Vec<AnyElement>, cols: u16, spans: &[(u16, u16)], stack: bool) -> Div {
+    let mut grid = div().grid().grid_cols(if stack { 1 } else { cols }).gap(px(16.));
+    for (i, card) in cards.into_iter().enumerate() {
+        let (c, r) = if stack { (1, 1) } else { spans.get(i).copied().unwrap_or((cols, 1)) };
+        // (a one-cell grid of its own: the card fills the cell, also its height)
+        grid = grid.child(div().grid().grid_cols(1).col_span(c).row_span(r).child(card));
+    }
+    grid
+}
+
+/// Below this content width a page shows its cards one per row.
+pub const GRID_MIN: f32 = 760.;
+
 pub fn page_width(window: &gpui::Window, max: f32) -> f32 {
     (window.viewport_size().width / px(1.) - 272.).clamp(320., max)
 }

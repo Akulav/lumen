@@ -7,6 +7,19 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-12
+
+### Changed
+- **Engine and Settings use the whole page**: their cards sit two side by side, each row filling the page edge to edge,
+  and cards in a row are equally tall, so tops and bottoms line up. The Engine page now fits on one screen: status and
+  live numbers | hardware and backend, loading | model settings, then the log. Settings → Images shows the model list
+  beside LoRAs and quality.
+- Settings' tabs share the whole tab bar, each centred in its part.
+- Recommended models fill their card in equal columns (as many as fit), with the Download buttons lined up; before, a
+  fixed card width left a wide gap on the right.
+- **Update llama.cpp from About & updates**, next to the Lumen update; highlighted when a newer build is out.
+- Card subtitles wrap instead of being cut off; the image quality slider shows short names (the subtitle has the rest).
+
 ## [0.28.1] - 2026-12-12
 
 ### Changed

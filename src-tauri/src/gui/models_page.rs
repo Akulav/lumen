@@ -24,14 +24,18 @@ impl Lumen {
                 .child(widgets::page_header(t, "Models", "Models", "Download, load and switch the models that run on this computer."))
                 .when(!self.downloads.is_empty(), |d| d.child(self.render_downloads(cx)))
                 .child(self.render_installed(cx))
-                .child(self.render_catalog(cx))
+                .child(self.render_catalog(window, cx))
                 .child(self.render_hf(window, cx)),
         )
     }
 
     pub fn render_engine_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let settings = self.settings_cards("engine", window, cx);
+        let stack = widgets::page_width(window, 1100.) - 56. < widgets::GRID_MIN;
+        // status | hardware & backend, loading | model settings, then the log across the page
+        let mut cards = vec![self.render_engine(cx).into_any_element(), self.render_hardware(cx).into_any_element()];
+        cards.extend(self.settings_cards("engine", window, cx));
+        cards.push(self.render_logs(cx).into_any_element());
         div().id("engine-page").size_full().overflow_y_scroll().flex().flex_col().items_center().track_scroll(&self.page_scroll).child(
             div()
                 .flex()
@@ -41,23 +45,59 @@ impl Lumen {
                 .flex_none()
                 .p(px(28.))
                 .child(widgets::page_header(t, "Engine", "Engine", "llama.cpp runs the models: its state, the hardware it uses and how models load."))
-                .child(self.render_engine(cx))
-                .children(settings)
-                .child(self.render_logs(cx)),
+                .child(widgets::card_grid(cards, 2, &[(1, 1); 4], stack)),
         )
     }
 
+    /// llama.cpp's state: the loaded model's status and live numbers.
     fn render_engine(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let i = self.info.clone();
         let (status, color) = self.engine_status();
-        let backend = self.settings.backend.clone();
         let m = &self.metrics;
         let gib = |b: f64| b / 1_073_741_824.0;
         let vram = m["vram"].as_f64().unwrap_or(0.0);
         let vram_total = m["vram_total"].as_f64().filter(|v| *v > 0.0).unwrap_or(i.vram_total as f64);
-        let stat = |label: &str, value: String| div().flex().flex_col().gap(px(2.)).min_w(px(120.)).child(div().text_size(px(11.5)).text_color(t.text3).child(label.to_string())).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(value));
+        let stat = |label: &str, value: String| div().flex().flex_col().gap(px(2.)).min_w(px(0.)).child(div().text_size(px(11.5)).text_color(t.text3).child(label.to_string())).child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(value));
         let loaded = i.state == "ready" || i.state == "starting";
+        widgets::card(t)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "server", "Engine", "llama.cpp's llama-server, managed by Lumen")))
+                    .child(div().flex().flex_none().items_center().gap(px(6.)).text_size(px(13.)).child(widgets::dot(color, 9.)).child(status))
+                    .when(loaded, |d| {
+                        d.child(widgets::icon_button("unload", "power", "Unload", Kind::Secondary, true, t).tooltip(widgets::tip(vec!["Unload the model".into(), "Frees the VRAM and RAM it uses".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                            let app = me.app.clone();
+                            me.run(cx, async move { commands::unload_model(app).await }, |me, _, _| me.refresh_models());
+                        })))
+                    }),
+            )
+            .when(i.state == "starting", |d| d.child(widgets::bar(t, i.progress, t.accent)))
+            .when(i.state == "error" || !i.crash.is_empty(), |d| d.child(div().p(px(10.)).rounded(px(8.)).bg(t.surface2).text_size(px(12.5)).text_color(t.bad).child(if i.crash.is_empty() { i.message.clone() } else { format!("{} — {}", i.message, i.crash) })))
+            .child(div().h(px(1.)).bg(t.line))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap_x(px(12.))
+                    .gap_y(px(18.))
+                    .child(stat("Speed now", m["tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
+                    .child(stat("Average speed", m["avg_tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
+                    .child(stat("Context", if i.n_ctx > 0 { format!("{} tokens", widgets::fmt_ctx(i.n_ctx)) } else { "—".into() }))
+                    .child(stat("VRAM", if vram_total > 0.0 { format!("{:.1} / {:.1} GB", gib(vram), gib(vram_total)) } else { "—".into() }))
+                    .child(stat("Engine RAM", m["ram"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{:.1} GB", gib(x))).unwrap_or("—".into())))
+                    .child(stat("GPU / CPU load", format!("{:.0}% / {:.0}%", m["gpu"].as_f64().unwrap_or(0.0), m["cpu"].as_f64().unwrap_or(0.0)))),
+            )
+    }
+
+    /// The hardware the engine uses, the backend (which llama.cpp build) and its version.
+    fn render_hardware(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let i = self.info.clone();
+        let backend = self.settings.backend.clone();
         let runtime = crate::runtime::installed_version(&self.st, &backend).unwrap_or_else(|| "not installed yet".into());
         let backends: Vec<(&str, String)> = if cfg!(target_os = "macos") {
             vec![("metal", "Metal".into()), ("cpu", "CPU".into())]
@@ -77,67 +117,40 @@ impl Lumen {
                 cx.notify();
             }))
         }));
+        let note = |text: String| div().text_size(px(12.)).text_color(t.text3).child(text);
         widgets::card(t)
+            .child(widgets::section_title(t, "chip", "Hardware", fit::hardware_line(&i, &backend)))
+            .when(i.gpu_count > 1, |d| d.child(note(format!("{} GPUs share the model's layers (llama.cpp --fit sizes the split to their free VRAM).", i.gpu_count))))
+            .when(!i.gpu_devices.is_empty(), |d| d.child(note(format!("Devices used: {} (integrated GPUs next to a discrete card and software renderers are left out)", i.gpu_devices))))
+            .when(!i.npu.is_empty(), |d| d.child(note(format!("NPU: {} — detected; llama.cpp runs models on the GPU or CPU, not on NPUs.", i.npu))))
+            .child(div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.text2).child("Backend")).child(div().flex().child(seg)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "server", "Engine", "llama.cpp's llama-server, managed by Lumen")))
-                    .child(div().flex().items_center().gap(px(6.)).text_size(px(13.)).child(widgets::dot(color, 9.)).child(status))
-                    .when(loaded, |d| {
-                        d.child(widgets::icon_button("unload", "power", "Unload", Kind::Secondary, true, t).tooltip(widgets::tip(vec!["Unload the model".into(), "Frees the VRAM and RAM it uses".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
-                            let app = me.app.clone();
-                            me.run(cx, async move { commands::unload_model(app).await }, |me, _, _| me.refresh_models());
-                        })))
-                    }),
+                    .text_size(px(12.))
+                    .text_color(t.text3)
+                    .child(format!("llama.cpp {runtime}"))
+                    .child(widgets::button("rt-update", "Update llama.cpp", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, cx| me.update_llama(cx))))
+                    .child(widgets::button("open-logs", "Logs folder", Kind::Ghost, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, _| {
+                        let _ = commands::open_path(me.st.paths.root.join("logs").to_string_lossy().into_owned());
+                    }))),
             )
-            .when(i.state == "starting", |d| d.child(widgets::bar(t, i.progress, t.accent)))
-            .when(i.state == "error" || !i.crash.is_empty(), |d| d.child(div().p(px(10.)).rounded(px(8.)).bg(t.surface2).text_size(px(12.5)).text_color(t.bad).child(if i.crash.is_empty() { i.message.clone() } else { format!("{} — {}", i.message, i.crash) })))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(24.))
-                    .child(stat("Speed now", m["tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
-                    .child(stat("Average speed", m["avg_tps"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{x:.1} tok/s")).unwrap_or("—".into())))
-                    .child(stat("Context", if i.n_ctx > 0 { format!("{} tokens", widgets::fmt_ctx(i.n_ctx)) } else { "—".into() }))
-                    .child(stat("VRAM", if vram_total > 0.0 { format!("{:.1} / {:.1} GB", gib(vram), gib(vram_total)) } else { "—".into() }))
-                    .child(stat("Engine RAM", m["ram"].as_f64().filter(|x| *x > 0.0).map(|x| format!("{:.1} GB", gib(x))).unwrap_or("—".into())))
-                    .child(stat("GPU / CPU load", format!("{:.0}% / {:.0}%", m["gpu"].as_f64().unwrap_or(0.0), m["cpu"].as_f64().unwrap_or(0.0)))),
-            )
-            .child(div().h(px(1.)).bg(t.line))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).child(icon("chip", 15., t.text3)).child(fit::hardware_line(&i, &backend)))
-                    .when(i.gpu_count > 1, |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("{} GPUs share the model's layers (llama.cpp --fit sizes the split to their free VRAM).", i.gpu_count))))
-                    .when(!i.gpu_devices.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("Devices used: {} (integrated GPUs next to a discrete card and software renderers are left out)", i.gpu_devices))))
-                    .when(!i.npu.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("NPU: {} — detected; llama.cpp runs models on the GPU or CPU, not on NPUs.", i.npu))))
-                    .child(div().flex().items_center().gap(px(10.)).child(div().text_size(px(12.5)).text_color(t.text2).child("Backend")).child(seg))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .text_size(px(12.))
-                            .text_color(t.text3)
-                            .child(format!("llama.cpp: {runtime}"))
-                            .child(widgets::button("rt-update", "Update llama.cpp", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, cx| {
-                                let app = me.app.clone();
-                                me.toast("Updating llama.cpp…", false);
-                                me.run(cx, async move { commands::update_runtime(app).await }, |me, r, _| match r {
-                                    Ok(v) => me.toast(format!("llama.cpp {v} installed"), false),
-                                    Err(e) => me.toast(e, true),
-                                });
-                            })))
-                            .child(widgets::button("open-logs", "Logs folder", Kind::Ghost, true, t).h(px(28.)).on_click(cx.listener(|me, _, _, _| {
-                                let _ = commands::open_path(me.st.paths.root.join("logs").to_string_lossy().into_owned());
-                            }))),
-                    ),
-            )
+    }
+
+    /// Downloads the newest llama.cpp build for the backend (Engine page and About).
+    pub fn update_llama(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        self.toast("Updating llama.cpp…", false);
+        self.run(cx, async move { commands::update_runtime(app).await }, |me, r, _| match r {
+            Ok(v) => {
+                me.st.updates.write().runtime = None;
+                me.updates = me.st.updates.read().clone();
+                me.toast(format!("llama.cpp {v} installed"), false)
+            }
+            Err(e) => me.toast(e, true),
+        });
     }
 
     fn render_downloads(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -258,23 +271,26 @@ impl Lumen {
         card
     }
 
-    fn render_catalog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let backend = self.settings.backend.clone();
         let catalog = crate::models::catalog();
         let rec = fit::recommend(&catalog, &self.info, &backend).map(|c| c.id);
         let installed: std::collections::HashSet<String> = self.local.iter().map(|m| m.file.clone()).collect();
         let downloading: std::collections::HashSet<String> = self.downloads.values().map(|d| d.label.clone()).collect();
+        // as many equal columns as fit (cards at least 290 px), so the rows fill the card edge to edge
+        let inner = widgets::page_width(window, 1100.) - 56. - 38.;
+        let cols = ((inner + 12.) / (290. + 12.)).floor().max(1.) as u16;
         widgets::card(t)
             .child(widgets::section_title(t, "sparkle", "Recommended models", fit::hardware_line(&self.info, &backend)))
-            .child(div().flex().flex_wrap().gap(px(12.)).children(catalog.iter().map(|c| {
+            .child(div().grid().grid_cols(cols).gap(px(12.)).children(catalog.iter().map(|c| {
                 let f = fit::model_fit(c.size_gb as f64, c.moe, &self.info, &backend);
                 let is_rec = rec == Some(c.id);
                 let have = installed.contains(c.file);
                 let busy = downloading.contains(c.file);
                 let (repo, file) = (c.repo.to_string(), c.file.to_string());
                 div()
-                    .w(px(320.))
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -293,6 +309,8 @@ impl Lumen {
                     )
                     .child(div().flex().gap(px(6.)).flex_wrap().child(widgets::chip(t, format!("{:.1} GB", c.size_gb), t.text3)).child(widgets::chip(t, c.tag, t.text2)).child(fit_chip(t, f)).when(c.moe, |d| d.child(widgets::chip(t, "MoE", t.glow))).when(c.uncensored, |d| d.child(widgets::chip(t, "Uncensored", t.warn))))
                     .child(div().text_size(px(12.5)).text_color(t.text2).child(c.desc_en))
+                    // (the buttons line up at the bottom of each row)
+                    .child(div().flex_1())
                     .child(div().flex().child(if have {
                         widgets::button(SharedString::from(format!("cat-{}", c.id)), "Installed", Kind::Secondary, false, t)
                     } else {

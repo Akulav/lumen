@@ -429,7 +429,7 @@ impl Lumen {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.))
-                                    .child(div().flex().items_center().gap(px(8.)).child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(m.name)).child(widgets::chip(t, m.tag, t.accent)).child(widgets::chip(t, if downloaded { "Downloaded".to_string() } else { format!("{:.1} GB, downloads on first use", m.size_gb) }, if downloaded { t.good } else { t.text3 })))
+                                    .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(m.name)).child(widgets::chip(t, m.tag, t.accent)).child(widgets::chip(t, if downloaded { "Downloaded".to_string() } else { format!("{:.1} GB, downloads on first use", m.size_gb) }, if downloaded { t.good } else { t.text3 })))
                                     .child(div().text_size(px(12.)).text_color(t.text3).child(m.desc)),
                             ),
                     );
@@ -480,7 +480,7 @@ impl Lumen {
                                 .child(div().w_full().h(px(4.)).bg(if filled { t.accent } else { t.line2 }))
                                 .child(div().absolute().left(px(0.)).size(px(if stop == q { 16. } else { 10. })).rounded_full().bg(if filled { t.accent } else { t.line2 }).border_2().border_color(t.surface)),
                         )
-                        .child(div().text_size(px(11.5)).text_color(if stop == q { t.text } else { t.text3 }).child(crate::imagegen::QUALITY_NAMES[stop as usize - 1]))
+                        .child(div().text_size(px(11.5)).text_color(if stop == q { t.text } else { t.text3 }).whitespace_nowrap().child(crate::imagegen::QUALITY_NAMES[stop as usize - 1].split(" (").next().unwrap_or_default()))
                 }));
                 vec![
                     models.into_any_element(),
@@ -535,7 +535,7 @@ impl Lumen {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from Model Context Protocol servers")))
+                        .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "plug", "MCP servers", "Tools from MCP servers")))
                         .child(widgets::icon_button("mcp-paste", "clip", "Paste config", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Add servers from the clipboard".into(), "Copy an {\"mcpServers\": …} block from a server's README first".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| me.paste_mcp(cx))))
                         .child(widgets::icon_button("mcp-re", "refresh", "", Kind::Ghost, saved, t).tooltip(widgets::tip(vec!["Reconnect".into(), "Start the saved servers again".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
                             commands::mcp_reconnect(me.app.clone(), State(&me.st));
@@ -739,13 +739,27 @@ impl Lumen {
         let t = self.theme;
         let tab = self.settings_tab;
         let body = self.settings_cards(tab, window, cx);
+        // cards side by side where they fit: rows fill the page, cards in a row are equally tall
+        // (images: the model list on the left, LoRAs and quality stacked beside it, how it works below)
+        let spans: &[(u16, u16)] = match tab {
+            "chat" | "system" | "tools" => &[(1, 1), (1, 1)],
+            "images" => &[(1, 2), (1, 1), (1, 1)],
+            _ => &[],
+        };
+        let stack = spans.is_empty() || widgets::page_width(window, 1100.) - 56. < widgets::GRID_MIN;
+        let body = widgets::card_grid(body, 2, spans, stack);
+        // the tabs share the bar's whole width, each centred in its part
         let tabs = div().flex().flex_wrap().gap(px(4.)).p(px(4.)).rounded(px(12.)).bg(t.surface2).border_1().border_color(t.line).children(TABS.iter().map(|&(key, ic, name)| {
             let on = key == tab;
             let hover = t.surface3;
             div()
                 .id(SharedString::from(format!("stab-{key}")))
+                .flex_1()
+                .min_w(px(112.))
                 .flex()
                 .items_center()
+                .justify_center()
+                .whitespace_nowrap()
                 .gap(px(7.))
                 .h(px(32.))
                 .px(px(12.))
@@ -769,7 +783,7 @@ impl Lumen {
                 .flex()
                 .flex_col()
                 .gap(px(16.))
-                .w(px(widgets::page_width(window, 900.)))
+                .w(px(widgets::page_width(window, 1100.)))
                 .flex_none()
                 .p(px(28.))
                 .child(
@@ -782,7 +796,7 @@ impl Lumen {
                         .child(widgets::button("save-settings", "Save changes", Kind::Primary, dirty, t).on_click(cx.listener(|me, _, _, cx| me.save_fields(cx)))),
                 )
                 .child(tabs)
-                .children(body),
+                .child(body),
         )
     }
 
@@ -832,9 +846,20 @@ impl Lumen {
             } else if u.checked_at > 0 {
                 c = c.child(div().text_size(px(13.)).text_color(t.good).child("Lumen is up to date."));
             }
-            if let Some(r) = &u.runtime {
-                c = c.child(div().text_size(px(13.)).child(format!("llama.cpp {r} is available (Engine → Update llama.cpp).")));
-            }
+            // llama.cpp (the engine) updates on its own, whenever you like
+            let runtime = crate::runtime::installed_version(&self.st, &self.settings.backend).unwrap_or_else(|| "not installed yet".into());
+            c = c.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(div().flex_1().min_w(px(0.)).child(match &u.runtime {
+                        Some(r) => format!("llama.cpp {r} is available (installed: {runtime})."),
+                        None => format!("llama.cpp {runtime}"),
+                    }))
+                    .child(widgets::icon_button("about-rt-update", "download", "Update llama.cpp", if u.runtime.is_some() { Kind::Primary } else { Kind::Secondary }, true, t).on_click(cx.listener(|me, _, _, cx| me.update_llama(cx)))),
+            );
             if !u.error.is_empty() {
                 c = c.child(div().text_size(px(12.5)).text_color(t.bad).child(u.error.clone()));
             }
