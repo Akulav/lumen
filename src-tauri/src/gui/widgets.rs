@@ -849,7 +849,8 @@ pub fn section_title(t: Theme, name: &'static str, title: impl Into<SharedString
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w(px(0.))
+                // (never squeezed to a letter a line by what sits beside it)
+                .min_w(px(140.))
                 .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
                 // (wraps: a card beside another is narrower than the page)
                 .child(div().text_size(px(12.)).text_color(t.text3).child(sub.into())),

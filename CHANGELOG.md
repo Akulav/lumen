@@ -7,6 +7,14 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-12
+
+### Fixed
+- Engine page: with a model loaded, a long model name squeezed the card's title into one letter a line. The model's
+  name now has a line of its own under the title (cut with "…" when it is longer than the card, full name on hover),
+  and card titles can no longer be squeezed that narrow anywhere.
+- An engine error in the sidebar pointed to Models; it now points to the Engine page.
+
 ## [1.0.0] - 2026-12-12
 
 Lumen 1.0: local chat, models, engine, images, tools and updates on Windows, Linux and macOS, polished and checked

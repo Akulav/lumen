@@ -949,7 +949,7 @@ impl Lumen {
             "ready" => (model, t.good),
             "starting" => (format!("Loading {model}… {:.0}%", i.progress * 100.0), t.warn),
             "runtime" => (i.message.clone(), t.warn),
-            "error" => ("Engine error: see Models".into(), t.bad),
+            "error" => ("Engine error: see the Engine page".into(), t.bad),
             _ if i.idle_unloaded_min > 0 => (format!("Unloaded after {} idle min", i.idle_unloaded_min), t.text3),
             _ => ("No model loaded".into(), t.text3),
         }

@@ -67,13 +67,24 @@ impl Lumen {
                     .items_center()
                     .gap(px(10.))
                     .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "server", "Engine", "llama.cpp's llama-server, managed by Lumen")))
-                    .child(div().flex().flex_none().items_center().gap(px(6.)).text_size(px(13.)).child(widgets::dot(color, 9.)).child(status))
                     .when(loaded, |d| {
                         d.child(widgets::icon_button("unload", "power", "Unload", Kind::Secondary, true, t).tooltip(widgets::tip(vec!["Unload the model".into(), "Frees the VRAM and RAM it uses".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
                             let app = me.app.clone();
                             me.run(cx, async move { commands::unload_model(app).await }, |me, _, _| me.refresh_models());
                         })))
                     }),
+            )
+            // the model's name on a line of its own: next to the title a long one squeezed the title to one letter a line
+            .child(
+                div()
+                    .id("engine-status")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .child(widgets::dot(color, 9.))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status.clone()))
+                    .tooltip(widgets::tip(vec![status], t.dark)),
             )
             .when(i.state == "starting", |d| d.child(widgets::bar(t, i.progress, t.accent)))
             .when(i.state == "error" || !i.crash.is_empty(), |d| d.child(div().p(px(10.)).rounded(px(8.)).bg(t.surface2).text_size(px(12.5)).text_color(t.bad).child(if i.crash.is_empty() { i.message.clone() } else { format!("{} — {}", i.message, i.crash) })))
