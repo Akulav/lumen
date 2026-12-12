@@ -257,10 +257,22 @@ pub async fn unload_idle(app: &AppHandle, minutes: u32) {
     set_status(app, |i| i.idle_unloaded_min = minutes);
 }
 
-/// Load `model_file` (relative to the models folder). Replaces the running model.
-/// `--fit on` lets llama.cpp pick GPU layers and the largest context that fits the free VRAM
-/// (never below 8k); the resulting n_ctx is read back from `/props` and drives the context meter.
+/// The engine settings a load uses (context size, KV cache precision, MoE layers kept in RAM). The loaded model
+/// keeps the key it was started with (`LlmInfo::engine_key`); a different one means a setting changed since.
+pub fn engine_key(s: &crate::state::Settings) -> String {
+    format!("{}|{}|{}", s.ctx_size, s.kv_cache, s.n_cpu_moe)
+}
+
+/// Load `model_file` (relative to the models folder) with the engine settings. Replaces the running model.
 pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
+    start_llm_with(app, model_file, 0).await
+}
+
+/// `start_llm`, with a context of at least `min_ctx` tokens (a chat whose own limit is above the engine's size).
+/// `--fit on` lets llama.cpp pick GPU layers and, without a fixed size, the largest context that fits the free
+/// VRAM (never below 8k); with one it keeps the size and moves more of the model to RAM instead. The resulting
+/// n_ctx is read back from `/props` and drives the context meter.
+pub async fn start_llm_with(app: &AppHandle, model_file: &str, min_ctx: u32) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let model_path = state.paths.models.join(model_file);
     if !model_path.exists() {
@@ -328,9 +340,10 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
         "--fit-ctx".into(),
         "8192".into(),
     ];
-    if settings.ctx_size > 0 {
+    let ctx_asked = settings.ctx_size.max(min_ctx);
+    if ctx_asked > 0 {
         args.push("--ctx-size".into());
-        args.push(settings.ctx_size.to_string());
+        args.push(ctx_asked.to_string());
     }
     if settings.n_cpu_moe > 0 {
         args.push("--n-cpu-moe".into());
@@ -384,7 +397,7 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
                 // Another program (a game, a second model) took VRAM after --fit measured it, or the chosen
                 // context size is more than the card holds, so the KV cache didn't fit: once, try again with a
                 // small context (the later --ctx-size wins).
-                if attempt == 0 && (settings.ctx_size == 0 || settings.ctx_size > RETRY_CTX) && is_out_of_memory(&e.to_string()) {
+                if attempt == 0 && (ctx_asked == 0 || ctx_asked > RETRY_CTX) && is_out_of_memory(&e.to_string()) {
                     attempt += 1;
                     let _ = child.wait().await;
                     state.log("[lumen] out of VRAM while loading: retrying with an 8k context".to_string());
@@ -416,6 +429,8 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
         i.state = "ready".into();
         i.port = port;
         i.n_ctx = n_ctx;
+        i.ctx_asked = ctx_asked;
+        i.engine_key = engine_key(&settings);
         i.vision = vision;
         i.message = String::new();
         i.crash.clear();

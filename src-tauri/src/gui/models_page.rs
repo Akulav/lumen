@@ -47,25 +47,6 @@ impl Lumen {
         )
     }
 
-    /// Loads the current model again so a changed engine setting (context size, KV cache, MoE) takes effect.
-    pub fn reload_for_engine(&mut self, cx: &mut Context<Self>) {
-        let Some(model) = self.info.model.clone().filter(|_| self.info.state == "ready") else {
-            return;
-        };
-        if !self.st.generations.lock().is_empty() {
-            self.toast("A reply is running: the change applies the next time the model loads.", true);
-            return;
-        }
-        self.toast("Loading the model again with the new setting…", false);
-        let app = self.app.clone();
-        self.run(cx, async move { commands::load_model(app, model).await }, |me, r, _| {
-            if let Err(e) = r {
-                me.toast(e, true);
-            }
-            me.refresh_models();
-        });
-    }
-
     fn render_engine(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let i = self.info.clone();

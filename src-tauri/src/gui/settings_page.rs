@@ -260,25 +260,6 @@ impl Lumen {
                 })))
             }};
         }
-        // the same for an engine setting: a loaded model is loaded again so the change takes effect now
-        macro_rules! engine_choice {
-            ($id:literal, $field:ident, $opts:expr, $cur:expr) => {{
-                let (row, items) = widgets::segmented($id, $opts, &$cur, t);
-                div().flex().child(row.children(items.into_iter().map(|(v, el)| {
-                    el.on_click(cx.listener(move |me, _, _, cx| {
-                        #[allow(irrefutable_let_patterns)]
-                        if let Ok(x) = v.parse() {
-                            if me.settings.$field != x {
-                                me.settings.$field = x;
-                                me.save_settings(cx);
-                                me.reload_for_engine(cx);
-                            }
-                        }
-                    }))
-                })))
-            }};
-        }
-
         // a label above its control
         macro_rules! field {
             ($text:expr, $control:expr) => {
@@ -296,10 +277,10 @@ impl Lumen {
                     .child(note("An unloaded model comes back by itself with the next message."))
                     .into_any_element(),
                 widgets::card(t)
-                    .child(widgets::section_title(t, "server", "Model settings", "A loaded model reloads to apply a change"))
-                    .child(field!("Context size", engine_choice!("ctx", ctx_size, vec![("0", "Auto (fit VRAM)".to_string()), ("8192", "8k".into()), ("16384", "16k".into()), ("32768", "32k".into()), ("65536", "64k".into()), ("131072", "128k".into())], s.ctx_size.to_string())))
-                    .child(field!("KV cache precision", engine_choice!("kv", kv_cache, vec![("f16", "f16 (best)".to_string()), ("q8_0", "q8_0 (half the memory)".into()), ("q4_0", "q4_0 (smallest)".into())], s.kv_cache)))
-                    .child(field!("MoE expert layers kept in RAM", engine_choice!("moe", n_cpu_moe, vec![("0", "Auto".to_string()), ("8", "8".into()), ("16", "16".into()), ("32", "32".into()), ("99", "All".into())], s.n_cpu_moe.to_string())))
+                    .child(widgets::section_title(t, "server", "Model settings", "Apply from the next message (the model loads again with them)"))
+                    .child(field!("Context size", choice!("ctx", ctx_size, vec![("0", "Auto (fit VRAM)".to_string()), ("8192", "8k".into()), ("16384", "16k".into()), ("32768", "32k".into()), ("65536", "64k".into()), ("131072", "128k".into())], s.ctx_size.to_string())))
+                    .child(field!("KV cache precision", choice!("kv", kv_cache, vec![("f16", "f16 (best)".to_string()), ("q8_0", "q8_0 (half the memory)".into()), ("q4_0", "q4_0 (smallest)".into())], s.kv_cache)))
+                    .child(field!("MoE expert layers kept in RAM", choice!("moe", n_cpu_moe, vec![("0", "Auto".to_string()), ("8", "8".into()), ("16", "16".into()), ("32", "32".into()), ("99", "All".into())], s.n_cpu_moe.to_string())))
                     .child(note("Auto lets llama.cpp's --fit decide how much of a mixture-of-experts model stays on the GPU."))
                     .into_any_element(),
             ],

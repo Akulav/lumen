@@ -546,6 +546,7 @@ impl Lumen {
                     "serverRestarting" => "The model server stopped; restarting it and trying again…".to_string(),
                     "answerNow" => "Out of tool rounds: asking the model for its answer now.".to_string(),
                     "reloading" => "Loading the chat model…".to_string(),
+                    "resizing" => "Loading the model again with the new context size…".to_string(),
                     "waitingForModel" => "Waiting for the model to finish loading…".to_string(),
                     k => k.to_string(),
                 });

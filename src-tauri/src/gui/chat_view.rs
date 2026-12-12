@@ -91,8 +91,6 @@ impl Lumen {
         let budget = known.max(1);
         let used = o.chat.ctx_used;
         let limit = o.chat.ctx_limit;
-        // the model's own window (loaded, or the last one): a chat's limit above it needs a reload with more
-        let window_now = { let n = self.st.info.read().n_ctx; if n > 0 { n } else { self.st.settings.read().last_n_ctx } };
         let frac = used as f32 / budget as f32;
         let assistants = self.settings.assistants.clone();
         let current = o.chat.assistant_id.as_ref().and_then(|id| assistants.iter().find(|a| &a.id == id)).map(|a| a.name.clone()).unwrap_or("Default assistant".into());
@@ -295,7 +293,7 @@ impl Lumen {
                             "Context used".into(),
                             format!("{} of {} tokens. Older messages are compressed automatically near the limit.", widgets::fmt_ctx(used), widgets::fmt_ctx(budget)),
                             format!("This chat's limit: {}. Click to change (Auto → 8k → 16k → 32k → 64k → 128k).", if limit == 0 { "Auto (the model's window)".to_string() } else { widgets::fmt_ctx(limit) }),
-                            "A limit above the model's window loads the model again with that context size.".into(),
+                            "A limit above the model's window loads the model again with that size at the next message.".into(),
                         ],
                         t.dark,
                     ))
@@ -310,20 +308,10 @@ impl Lumen {
                         };
                         let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
                         match commands::set_chat_limit(State(&me.st), id, next) {
+                            // (the meter shows the new size at once; the next message loads the model with it if needed)
                             Ok(_) => {
                                 if let Some(o) = me.open.as_mut() {
                                     o.chat.ctx_limit = next;
-                                }
-                                // the model's window is smaller than the new limit: give the engine that context size
-                                // and load the model again, so the limit is real and not just a number
-                                if next > window_now && next > me.settings.ctx_size {
-                                    me.settings.ctx_size = next;
-                                    me.save_settings(cx);
-                                    if me.info.state == "ready" {
-                                        me.reload_for_engine(cx);
-                                    } else {
-                                        me.toast(format!("Context size {}: applies when the model loads.", widgets::fmt_ctx(next)), false);
-                                    }
                                 }
                             }
                             Err(e) => me.toast(e, true),

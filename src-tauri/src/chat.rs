@@ -40,22 +40,59 @@ pub fn ymd(secs: i64) -> String {
     format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Context window for a chat as far as it is known: its own cap (if set) bounded by the model's window –
-/// the loaded model's, or while none is loaded the last one's (before, an unloaded model showed
-/// "40k / 2k"). 0 when nothing is known yet (no cap, no model ever loaded).
+/// The context window the chat's next message gets, for the meter: a changed engine size or a chat limit above
+/// the model's window counts at once, since the next message loads the model again with it (`reload_for`).
+/// Otherwise the chat's limit bounded by the model's window – the loaded model's, or while none is loaded the
+/// last one's (before, an unloaded model showed "40k / 2k"). 0 when nothing is known yet.
 pub fn known_budget(state: &AppState, chat: &Chat) -> u32 {
-    let loaded = state.info.read().n_ctx;
-    let model = if loaded > 0 { loaded } else { state.settings.read().last_n_ctx };
+    let (loaded, asked, key) = { let i = state.info.read(); (i.n_ctx, i.ctx_asked, i.engine_key.clone()) };
+    let (size, last, now) = { let s = state.settings.read(); (s.ctx_size, s.last_n_ctx, crate::server::engine_key(&s)) };
+    let model = if loaded > 0 && key == now {
+        loaded
+    } else if size > 0 {
+        size // a size set since the model loaded, or the one the next load asks for
+    } else if loaded > 0 {
+        loaded
+    } else {
+        last
+    };
     match (chat.ctx_limit, model) {
         (0, m) => m,
         (cap, 0) => cap,
+        // above the window: the next message asks for it (once: a load that got less, out of VRAM, isn't redone)
+        (cap, m) if cap > m && !(loaded > 0 && key == now && cap <= asked) => cap,
         (cap, m) => cap.min(m),
     }
 }
 
-/// Effective context window for a chat (prompt fitting, compression): `known_budget`, at least 2048.
+/// The context window a chat actually has now (prompt fitting, compression): its limit bounded by the loaded
+/// model's window (the last one's while none is loaded), at least 2048.
 pub fn budget(state: &AppState, chat: &Chat) -> u32 {
-    known_budget(state, chat).max(2048)
+    let loaded = state.info.read().n_ctx;
+    if loaded == 0 {
+        return known_budget(state, chat).max(2048);
+    }
+    match chat.ctx_limit {
+        0 => loaded,
+        cap => cap.min(loaded),
+    }
+    .max(2048)
+}
+
+/// Whether the chat's next message needs the loaded model loaded again, and the smallest context to ask for
+/// (0: the engine's own size): the engine settings changed since it loaded, or the chat's limit is above its
+/// window (and wasn't already asked for). None: use it as it is, or nothing is loaded.
+pub fn reload_for(state: &AppState, chat: &Chat) -> Option<u32> {
+    let (loaded, asked, key) = { let i = state.info.read(); (i.n_ctx, i.ctx_asked, i.engine_key.clone()) };
+    if loaded == 0 {
+        return None;
+    }
+    let (size, now) = { let s = state.settings.read(); (s.ctx_size, crate::server::engine_key(&s)) };
+    let more = chat.ctx_limit > loaded && chat.ctx_limit > asked;
+    if key == now && !more {
+        return None;
+    }
+    Some(if chat.ctx_limit > size.max(if key == now { loaded } else { 0 }) { chat.ctx_limit } else { 0 })
 }
 
 /// Re-estimates what the chat occupies after its history changed outside a turn (a deleted
@@ -351,7 +388,18 @@ async fn take_queued(app: &AppHandle, state: &AppState, chat_id: &str, project: 
 /// Brings the chat model back when none is loaded (idle unload, unloaded by hand, stepped aside for an image), or
 /// waits for one that is loading. The user's message is already in the chat while this runs.
 async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str) -> Result<()> {
+    let chat = state.db.chat(chat_id)?;
     if state.llm_url().is_some() {
+        // a new context size (or KV cache, MoE layers) applies from this message: load the model again with it,
+        // unless another chat is answering right now (then it waits for a later message)
+        let need = chat.as_ref().and_then(|c| reload_for(state, c));
+        let model = state.info.read().model.clone();
+        if let (Some(min), Some(m)) = (need, model) {
+            if state.generations.lock().len() <= 1 {
+                emit(app, chat_id, "notice", json!({"key": "resizing"}));
+                crate::server::start_llm_with(app, &m, min).await.map_err(|e| anyhow!("The model could not be loaded again: {e}"))?;
+            }
+        }
         return Ok(());
     }
     let loading = || matches!(state.info.read().state.as_str(), "starting" | "runtime");
@@ -359,7 +407,10 @@ async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str) -> Resul
         let last = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists());
         let m = last.ok_or_else(|| anyhow!("No model is loaded yet. Open Models and load one."))?;
         emit(app, chat_id, "notice", json!({"key": "reloading"}));
-        crate::server::start_llm(app, &m).await.map_err(|e| anyhow!("The model could not be loaded: {e}"))?;
+        // (a chat limit above the engine's size and the last window is asked for right away)
+        let (size, last) = { let s = state.settings.read(); (s.ctx_size, s.last_n_ctx) };
+        let min = chat.as_ref().map(|c| c.ctx_limit).filter(|&l| l > size && l > last).unwrap_or(0);
+        crate::server::start_llm_with(app, &m, min).await.map_err(|e| anyhow!("The model could not be loaded: {e}"))?;
     } else {
         emit(app, chat_id, "notice", json!({"key": "waitingForModel"}));
         for _ in 0..2400 {
@@ -1185,6 +1236,53 @@ mod tests {
         state.info.write().n_ctx = 0;
         state.settings.write().last_n_ctx = 0;
         assert_eq!(known_budget(&state, &chat), 16384);
+    }
+
+    /// A new context size shows at once and is what the next message loads the model with.
+    #[test]
+    fn context_size_applies_from_the_next_message() {
+        let state = AppState::new().unwrap();
+        let mut chat = state.db.create_chat(None, "New chat").unwrap();
+        let loaded = |n: u32, asked: u32| {
+            let key = crate::server::engine_key(&state.settings.read());
+            let mut i = state.info.write();
+            i.n_ctx = n;
+            i.ctx_asked = asked;
+            i.engine_key = key;
+        };
+        loaded(8192, 0); // Auto gave 8k (a model bigger than the card)
+        assert_eq!(known_budget(&state, &chat), 8192);
+        assert_eq!(reload_for(&state, &chat), None);
+        // the chat asks for 32k: shown now, loaded with the next message
+        chat.ctx_limit = 32768;
+        assert_eq!(known_budget(&state, &chat), 32768);
+        assert_eq!(budget(&state, &chat), 8192, "until then the prompt still fits the real window");
+        assert_eq!(reload_for(&state, &chat), Some(32768));
+        loaded(32768, 32768);
+        assert_eq!(reload_for(&state, &chat), None);
+        assert_eq!(budget(&state, &chat), 32768);
+        // asked for 64k but VRAM gave 8k: shows the truth and doesn't reload every message
+        chat.ctx_limit = 65536;
+        loaded(8192, 65536);
+        assert_eq!(known_budget(&state, &chat), 8192);
+        assert_eq!(reload_for(&state, &chat), None);
+        // a smaller limit needs no reload
+        chat.ctx_limit = 4096;
+        assert_eq!(known_budget(&state, &chat), 4096);
+        assert_eq!(reload_for(&state, &chat), None);
+        // the engine's size changed: shown at once (every Auto chat too), applied with the next message
+        chat.ctx_limit = 0;
+        state.settings.write().ctx_size = 16384;
+        assert_eq!(known_budget(&state, &chat), 16384);
+        assert_eq!(reload_for(&state, &chat), Some(0));
+        // KV cache precision changed: a reload, same size
+        loaded(16384, 16384);
+        state.settings.write().kv_cache = "q4_0".into();
+        assert_eq!(known_budget(&state, &chat), 16384);
+        assert_eq!(reload_for(&state, &chat), Some(0));
+        // nothing loaded: no reload (the next message loads it anyway)
+        state.info.write().n_ctx = 0;
+        assert_eq!(reload_for(&state, &chat), None);
     }
 
     #[test]

@@ -269,6 +269,13 @@ pub struct LlmInfo {
     pub crash: String,
     pub model: Option<String>,
     pub n_ctx: u32,
+    /// The `--ctx-size` the loaded model was started with (0: automatic). A load that ran short of VRAM gets less
+    /// (`n_ctx`), and isn't asked again for the same size.
+    pub ctx_asked: u32,
+    /// The engine settings it was started with (`server::engine_key`): when they change, the next message loads
+    /// the model again with them.
+    #[serde(skip)]
+    pub engine_key: String,
     pub port: u16,
     pub pid: u32,
     pub message: String,
