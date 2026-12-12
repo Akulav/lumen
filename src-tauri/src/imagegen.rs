@@ -512,27 +512,56 @@ pub fn installed(state: &AppState) -> Value {
 // Generation
 // ------------------------------------------------------------------------------------------------
 
+/// Most pictures one `generate_image` call makes.
+pub const MAX_BATCH: usize = 10;
+
+/// One call: a picture per prompt, all with the same size and extra negatives.
 pub struct Request {
-    pub prompt: String,
+    pub prompts: Vec<String>,
     pub negative: String,
     pub orientation: String,
+    /// -1: a new seed per picture; otherwise the first picture's seed (the next ones count up)
     pub seed: i64,
 }
 
-pub struct Generated {
+/// One finished picture (its PNG is in `data/attachments`).
+pub struct Image {
     pub file: String,
     pub width: u32,
     pub height: u32,
     pub seed: i64,
     pub prompt: String,
     pub negative: String,
-    pub model: String,
     pub elapsed_ms: u64,
-    pub unloaded_chat_model: bool,
 }
 
-fn progress(app: &AppHandle, chat_id: &str, call_id: &str, label: &str, frac: Option<f32>) {
-    crate::chat::emit(app, chat_id, "image_progress", json!({"call_id": call_id, "label": label, "frac": frac}));
+pub struct Generated {
+    pub images: Vec<Image>,
+    pub model: String,
+    pub unloaded_chat_model: bool,
+    /// prompts that were not drawn, and why (refused, or the batch stopped / failed before them)
+    pub notes: Vec<String>,
+}
+
+/// A stage of the job for the chat's progress card; `done` lists the pictures already finished, so they
+/// show while the rest are made.
+fn progress(app: &AppHandle, chat_id: &str, call_id: &str, label: &str, frac: Option<f32>, done: &[Image]) {
+    let files: Vec<&str> = done.iter().map(|i| i.file.as_str()).collect();
+    crate::chat::emit(app, chat_id, "image_progress", json!({"call_id": call_id, "label": label, "frac": frac, "done": files}));
+}
+
+/// The label of a stage inside a batch: "Image 3 of 10 · …" (just the stage for one picture).
+fn stage_label(i: usize, n: usize, stage: &str) -> String {
+    if n > 1 {
+        format!("Image {} of {n} · {stage}", i + 1)
+    } else {
+        stage.to_string()
+    }
+}
+
+/// How far the whole batch is when picture `i` of `n` is `within` (0…1) done.
+fn batch_frac(i: usize, n: usize, within: f32) -> f32 {
+    (i as f32 + within.clamp(0.0, 1.0)) / n.max(1) as f32
 }
 
 fn gib(bytes: u64) -> f32 {
@@ -562,7 +591,19 @@ pub fn must_unload(vram: f32, ram: f32, llm_gib: f32, need: f32) -> bool {
 
 pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Request, cancel: &AtomicBool) -> Result<Generated> {
     let state = app.state::<Arc<AppState>>().inner().clone();
-    check_prompt(&req.prompt).map_err(|e| anyhow!(e))?;
+    // refused prompts are skipped (and said so); only a batch with nothing left fails
+    let mut notes = Vec::new();
+    let mut prompts = Vec::new();
+    for (i, p) in req.prompts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).enumerate() {
+        match check_prompt(p) {
+            Ok(()) => prompts.push(p.to_string()),
+            Err(e) if req.prompts.len() == 1 => return Err(anyhow!(e)),
+            Err(e) => notes.push(format!("prompt {} was not drawn: {e}", i + 1)),
+        }
+    }
+    if prompts.is_empty() {
+        return Err(anyhow!(notes.first().cloned().unwrap_or_else(|| "no prompt to draw".into())));
+    }
     let (model, loras, q, backend) = {
         let s = state.settings.read();
         let m = find_model(&s.image_model);
@@ -575,9 +616,9 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
     // (downloads can be cancelled from the Models page / Settings → Images like any other download)
     let dl_cancel = Arc::new(AtomicBool::new(false));
 
-    progress(app, chat_id, call_id, "Getting the image engine ready…", None);
+    progress(app, chat_id, call_id, "Getting the image engine ready…", None, &[]);
     let exe = ensure_runtime(app, flav, dl_cancel.clone()).await?;
-    progress(app, chat_id, call_id, &format!("Getting {} ready (first use downloads ~{:.1} GB)…", model.name, model.size_gb), None);
+    progress(app, chat_id, call_id, &format!("Getting {} ready (first use downloads ~{:.1} GB)…", model.name, model.size_gb), None, &[]);
     let ckpt = checkpoint_path(&state, &model);
     ensure_file(app, model.repo, model.file, &ckpt, model.name, dl_cancel.clone()).await?;
     for l in &loras {
@@ -597,14 +638,14 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
     };
     let unloaded = must_unload(vram, ram, llm_gib, need);
     if unloaded {
-        progress(app, chat_id, call_id, "Making room on the GPU: the chat model steps aside (it comes back with your next message)…", None);
+        progress(app, chat_id, call_id, "Making room on the GPU: the chat model steps aside (it comes back with your next message)…", None, &[]);
         state.log(format!("[images] unloading the chat model: {vram:.1} GiB VRAM, chat model {llm_gib:.1} GiB, image needs {need:.1} GiB"));
         crate::server::stop_llm(app).await;
     }
     let offload = vram > 0.0 && need > vram - 0.5;
 
     // start sd-server
-    progress(app, chat_id, call_id, "Starting the image engine…", None);
+    progress(app, chat_id, call_id, "Starting the image engine…", None, &[]);
     let port = crate::server::free_port();
     let mut args: Vec<String> = vec![
         "--listen-ip".into(),
@@ -623,7 +664,46 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
     let (mut child, _pid) = crate::server::spawn_server(&state, &exe, &args)?;
     crate::server::spawn_logger(&mut child, state.logs.clone(), "sd", None);
     let base = format!("http://127.0.0.1:{port}");
-    let result = run_job(&state, app, chat_id, call_id, &base, &mut child, &model, &loras, &req, (w, h), &qual, turbo, cancel).await;
+    let (fw, fh) = if qual.hires > 0.0 { ((w as f32 * qual.hires) as u32, (h as f32 * qual.hires) as u32) } else { (w, h) };
+    // one engine for the whole batch; each picture is saved as soon as it is done, so a stop or a failure
+    // halfway keeps the ones already made
+    let mut images: Vec<Image> = Vec::new();
+    let mut failed: Option<anyhow::Error> = None;
+    match connect(&state, &base, &mut child, &model, &loras, cancel).await {
+        Err(e) => failed = Some(e),
+        Ok((ckpt_id, lora_list)) => {
+            let n = prompts.len();
+            let job = Job { state: &state, app, chat_id, call_id, base: &base, ckpt_id: &ckpt_id, loras: &lora_list, model: &model, size: (w, h), qual: &qual, turbo };
+            for (i, p) in prompts.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let seed = if req.seed >= 0 { (req.seed + i as i64) % 2_147_483_647 } else { (crate::state::now_ms() + i as i64 * 7919) % 2_147_483_647 };
+                match paint(&job, &mut child, p, &req.negative, seed, (i, n), &images, cancel).await {
+                    Ok((png, elapsed, prompt, negative)) => {
+                        let file = format!("{}.png", crate::state::new_id());
+                        if let Err(e) = std::fs::write(state.paths.attachments.join(&file), png) {
+                            failed = Some(e.into());
+                            break;
+                        }
+                        images.push(Image { file, width: fw, height: fh, seed, prompt, negative, elapsed_ms: elapsed });
+                        progress(app, chat_id, call_id, &stage_label(i, n, "Done"), Some(batch_frac(i, n, 1.0)), &images);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let left = n - images.len();
+            if left > 0 && !images.is_empty() {
+                notes.push(match &failed {
+                    Some(e) => format!("the last {left} picture(s) were not made: {e}"),
+                    None => format!("stopped by the user: the last {left} picture(s) were not made"),
+                });
+            }
+        }
+    }
     let _ = child.start_kill();
     let _ = child.wait().await;
     // the chat model stepped aside for the image: bring it back now (in the background, so the picture shows
@@ -638,31 +718,32 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
             });
         }
     }
-    let (png, seed, elapsed, prompt, negative) = result?;
-
-    let file = format!("{}.png", crate::state::new_id());
-    std::fs::write(state.paths.attachments.join(&file), png)?;
-    let (fw, fh) = if qual.hires > 0.0 { ((w as f32 * qual.hires) as u32, (h as f32 * qual.hires) as u32) } else { (w, h) };
-    Ok(Generated { file, width: fw, height: fh, seed, prompt, negative, model: model.name.to_string(), elapsed_ms: elapsed, unloaded_chat_model: unloaded })
+    if images.is_empty() {
+        return Err(match failed {
+            Some(e) => e,
+            None => anyhow!("stopped"),
+        });
+    }
+    Ok(Generated { images, model: model.name.to_string(), unloaded_chat_model: unloaded, notes })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_job(
-    state: &AppState,
-    app: &AppHandle,
-    chat_id: &str,
-    call_id: &str,
-    base: &str,
-    child: &mut tokio::process::Child,
-    model: &ImageModel,
-    loras: &[ImageLora],
-    req: &Request,
-    (w, h): (u32, u32),
-    qual: &Quality,
+/// What every picture of one batch shares.
+struct Job<'a> {
+    state: &'a AppState,
+    app: &'a AppHandle,
+    chat_id: &'a str,
+    call_id: &'a str,
+    base: &'a str,
+    ckpt_id: &'a str,
+    loras: &'a [Value],
+    model: &'a ImageModel,
+    size: (u32, u32),
+    qual: &'a Quality,
     turbo: bool,
-    cancel: &AtomicBool,
-) -> Result<(Vec<u8>, i64, u64, String, String)> {
-    use base64::Engine;
+}
+
+/// Waits until sd-server answers, then names the checkpoint and the LoRAs the way the server does.
+async fn connect(state: &AppState, base: &str, child: &mut tokio::process::Child, model: &ImageModel, loras: &[ImageLora], cancel: &AtomicBool) -> Result<(String, Vec<Value>)> {
     let http = &state.local;
     // wait until it answers
     let start = Instant::now();
@@ -705,13 +786,20 @@ async fn run_job(
             json!({"path": path, "multiplier": l.multiplier, "is_high_noise": false})
         })
         .collect();
+    Ok((ckpt_id, lora_list))
+}
 
-    let prompt = format!("{}{}", model.prefix, req.prompt.trim());
-    let negative = [model.negative, req.negative.trim(), extra_negative(&req.prompt)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+/// Paints one picture (`i` of `n` in the batch): the PNG, how long it took, and the prompts sent.
+#[allow(clippy::too_many_arguments)]
+async fn paint(job: &Job<'_>, child: &mut tokio::process::Child, user_prompt: &str, user_negative: &str, seed: i64, (i, n): (usize, usize), done: &[Image], cancel: &AtomicBool) -> Result<(Vec<u8>, u64, String, String)> {
+    use base64::Engine;
+    let Job { state, app, chat_id, call_id, base, ckpt_id, loras: lora_list, model, size: (w, h), qual, turbo } = *job;
+    let http = &state.local;
+    let prompt = format!("{}{}", model.prefix, user_prompt.trim());
+    let negative = [model.negative, user_negative.trim(), extra_negative(user_prompt)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
     let steps = if turbo { 8 } else { ((model.steps as f32) * qual.steps_factor).round() as u32 };
     let cfg = if turbo { 1.0 } else { model.cfg };
     let sampler = if turbo { "lcm" } else { model.sampler };
-    let seed = if req.seed >= 0 { req.seed } else { crate::state::now_ms() % 2_147_483_647 };
     let mut body = json!({
         "model": {"recipe": "sdxl-checkpoint", "models": {"model": ckpt_id}},
         "prompt": prompt,
@@ -755,7 +843,7 @@ async fn run_job(
                 let b64 = j["result"]["images"][0]["b64_json"].as_str().ok_or_else(|| anyhow!("the job finished without an image"))?;
                 let png = base64::engine::general_purpose::STANDARD.decode(b64)?;
                 let elapsed = (j["completed"].as_i64().unwrap_or(0) - j["started"].as_i64().unwrap_or(0)).max(0) as u64;
-                return Ok((png, seed, elapsed, prompt, negative));
+                return Ok((png, elapsed, prompt, negative));
             }
             "failed" | "cancelled" => {
                 let m = j["error"]["message"].as_str().unwrap_or("generation failed").to_string();
@@ -777,7 +865,7 @@ async fn run_job(
             "upscaling" => ("Upscaling…".to_string(), Some(0.5)),
             _ => ("Loading the image model…".to_string(), Some(0.03)),
         };
-        progress(app, chat_id, call_id, &label, frac);
+        progress(app, chat_id, call_id, &stage_label(i, n, &label), frac.map(|f| batch_frac(i, n, f)), done);
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
@@ -802,6 +890,17 @@ mod tests {
         assert!(check_prompt("kidney beans and a minority report poster").is_ok());
         assert_eq!(extra_negative("a child flying a kite"), "nsfw, nude, naked, sexual, lingerie, cleavage");
         assert_eq!(extra_negative("1girl, beach"), "child, loli, shota, underage");
+    }
+
+    /// A batch's progress runs once from 0 to 1 over all its pictures; a single picture keeps plain labels.
+    #[test]
+    fn batch_progress() {
+        assert_eq!(batch_frac(0, 1, 0.5), 0.5);
+        assert_eq!(batch_frac(2, 4, 0.0), 0.5);
+        assert_eq!(batch_frac(3, 4, 1.0), 1.0);
+        assert_eq!(batch_frac(0, 10, 2.0), 0.1, "clamped");
+        assert_eq!(stage_label(0, 1, "Painting"), "Painting");
+        assert_eq!(stage_label(2, 10, "Painting"), "Image 3 of 10 · Painting");
     }
 
     #[test]

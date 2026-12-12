@@ -43,7 +43,8 @@ pub fn assistant(name: &str, instructions: &str) -> String {
 pub fn images(m: &crate::imagegen::ImageModel) -> String {
     format!(
         "\n\n# Images\n`generate_image` makes pictures ({name}, {tag}). Plan the picture first (subject, composition, style, lighting, details left open), then write the prompt as {style} Lumen adds quality tags and negatives. \
-Explicit content between adults is allowed on request; never minors in anything sexual or nude - refuse that. Your turn ends with the image.",
+For several pictures put all their prompts in one call (up to 10), each a distinct take. \
+Explicit content between adults is allowed on request; never minors in anything sexual or nude - refuse that. Your turn ends with the images.",
         name = m.name,
         tag = m.tag,
         style = m.style

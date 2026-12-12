@@ -194,7 +194,9 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   (`SendOpts.keep`). Dropping a folder on the window (`Lumen::on_drop`) opens its project (`open_folder`) as the chat's workspace.
 - Assistants: `settings.assistants` (role + optional temperature), `chats.assistant_id`; `chat::system_prompt` and
   `gen_params_for` apply them.
-- Images (`imagegen.rs`): the `generate_image` tool ends the turn (`chat::run_turn` `image_done`); `sd-server` runs per
+- Images (`imagegen.rs`): the `generate_image` tool ends the turn (`chat::run_turn` `image_done`); one call carries up to
+  `MAX_BATCH` (10) `prompts`, painted in a row by one `sd-server` per call (finished ones listed in `image_progress.done`,
+  kept on stop/failure; display `images` holds them all); `sd-server` runs per
   job (`--api-key state.api_key`, `--model-dir LumenData/imagegen` with `checkpoints/` + `loras/`, recipe
   `sdxl-checkpoint`, file IDs from `/sdcpp/v1/model-files` and capabilities) and is stopped after it. `must_unload`
   decides whether the chat model leaves the GPU first; `chat::send` reloads the last model when none is loaded.

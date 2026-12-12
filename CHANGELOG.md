@@ -7,6 +7,15 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-12
+
+### Added
+- Several images from one request: ask for "10 pictures of…" and the model writes a prompt for each and Lumen paints
+  them one after another (up to 10 per request), without asking again. The image engine starts once for the whole
+  batch, finished pictures show in the progress card while the rest are made, and the batch appears as a grid
+  (click a picture for full size; "prompts" lists what made each one). Stopping halfway keeps the pictures already
+  done, and a prompt that is refused is skipped instead of failing the whole batch.
+
 ## [1.0.1] - 2026-12-12
 
 ### Fixed

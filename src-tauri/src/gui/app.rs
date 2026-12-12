@@ -531,6 +531,7 @@ impl Lumen {
                 let t = l.tool.get_or_insert_with(|| serde_json::json!({"name": "generate_image"}));
                 t["image_label"] = p["label"].clone();
                 t["image_frac"] = p["frac"].clone();
+                t["image_done"] = p["done"].clone();
             }
             "tool_progress" => {
                 if let Some(l) = self.live.as_mut() {

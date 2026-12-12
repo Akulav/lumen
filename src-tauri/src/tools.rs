@@ -196,15 +196,67 @@ pub fn definitions(project: bool, web: bool) -> Vec<Value> {
     }
     v.push(func(
         "generate_image",
-        "Generate an image on this PC with the image model chosen in Settings and show it to the user. Use it whenever the user asks you to draw, paint, render, create or generate a picture. Write `prompt` in the style the image model expects (see 'Images' in your instructions), from the user's description plus sensible details they left open. Lumen downloads and loads everything itself; the image appears in the chat with a progress bar, and your turn ends with it.",
+        "Generate images on this PC with the image model chosen in Settings and show them to the user. Use it whenever the user asks you to draw, paint, render, create or generate pictures. Put one prompt per picture in `prompts`: one for a single image, and for several (\"make 5 images of…\") all of them in this one call, each a different take, at most 10. Write each prompt in the style the image model expects (see 'Images' in your instructions), from the user's description plus sensible details they left open. Lumen downloads and loads everything itself; the images appear in the chat with a progress bar, and your turn ends with them.",
         json!({"type": "object", "properties": {
-            "prompt": {"type": "string", "description": "What to draw, written for the image model (see 'Images'). Don't repeat the quality tags Lumen adds itself."},
-            "negative_prompt": {"type": "string", "description": "Optional: things to keep out of this particular image (Lumen adds the usual quality negatives itself)"},
+            "prompts": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": crate::imagegen::MAX_BATCH, "description": "One prompt per picture, written for the image model (see 'Images'). Don't repeat the quality tags Lumen adds itself."},
+            "negative_prompt": {"type": "string", "description": "Optional: things to keep out of these images (Lumen adds the usual quality negatives itself)"},
             "orientation": {"type": "string", "enum": ["square", "portrait", "landscape", "tall", "wide"], "description": "portrait for one standing person, landscape for scenes; square when unsure"},
-            "seed": {"type": "integer", "description": "Optional: reuse a seed from an earlier image to vary it slightly; omit for a new image"}
-        }, "required": ["prompt"]}),
+            "seed": {"type": "integer", "description": "Optional: reuse a seed from an earlier image to vary it slightly; omit for new images"}
+        }, "required": ["prompts"]}),
     ));
     v
+}
+
+/// The prompts of a `generate_image` call (at most `MAX_BATCH`) and how many more were sent. Takes
+/// `prompts` as a list (or one string), and an old-style `prompt` too: models don't always follow the schema.
+fn image_prompts(a: &Value) -> (Vec<String>, usize) {
+    let mut all: Vec<String> = match &a["prompts"] {
+        Value::Array(v) => v.iter().filter_map(|p| p.as_str().or(p["prompt"].as_str())).map(str::to_string).collect(),
+        Value::String(s) => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) => v,
+            Err(_) => vec![s.clone()],
+        },
+        _ => Vec::new(),
+    };
+    if let Some(p) = a["prompt"].as_str() {
+        all.insert(0, p.to_string());
+    }
+    all.retain(|p| !p.trim().is_empty());
+    let extra = all.len().saturating_sub(crate::imagegen::MAX_BATCH);
+    all.truncate(crate::imagegen::MAX_BATCH);
+    (all, extra)
+}
+
+/// What the model reads after `generate_image`, and what the chat shows: the first picture's fields at the
+/// top (how single images were stored) plus every picture under `images`.
+fn image_output(g: &crate::imagegen::Generated) -> ToolOutput {
+    let first = &g.images[0];
+    let mut content = if g.images.len() == 1 {
+        format!("The image was generated and is shown to the user ({}×{}, {}, seed {}). Prompt used: {}", first.width, first.height, g.model, first.seed, first.prompt)
+    } else {
+        let mut s = format!("{} images were generated and are shown to the user ({}×{}, {}):", g.images.len(), first.width, first.height, g.model);
+        for (i, im) in g.images.iter().enumerate() {
+            s.push_str(&format!("\n{}. seed {}: {}", i + 1, im.seed, im.prompt));
+        }
+        s
+    };
+    for n in &g.notes {
+        content.push_str(&format!("\nNote: {n}."));
+    }
+    let images: Vec<Value> = g
+        .images
+        .iter()
+        .map(|im| json!({"file": im.file, "width": im.width, "height": im.height, "seed": im.seed, "prompt": im.prompt, "negative": im.negative, "elapsed_ms": im.elapsed_ms}))
+        .collect();
+    ToolOutput {
+        content,
+        display: json!({
+            "kind": "image", "file": first.file, "width": first.width, "height": first.height, "seed": first.seed, "prompt": first.prompt,
+            "negative": first.negative, "model": g.model, "elapsed_ms": first.elapsed_ms, "unloaded_chat_model": g.unloaded_chat_model,
+            "images": images, "notes": g.notes,
+        }),
+        ok: true,
+    }
 }
 
 /// http(s) links in a text (Markdown and quotes around them are not part of the link).
@@ -458,24 +510,21 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
             })
         }
         "generate_image" => {
+            let (prompts, extra) = image_prompts(a);
+            if prompts.is_empty() {
+                return Err(anyhow!("`prompts` is empty: give one prompt per picture"));
+            }
             let req = crate::imagegen::Request {
-                prompt: s(a, "prompt")?.to_string(),
+                prompts,
                 negative: a["negative_prompt"].as_str().unwrap_or("").to_string(),
                 orientation: a["orientation"].as_str().unwrap_or("square").to_string(),
                 seed: a["seed"].as_i64().unwrap_or(-1),
             };
-            let g = crate::imagegen::generate(ctx.app, ctx.chat_id, call_id, req, ctx.cancel).await?;
-            Ok(ToolOutput {
-                content: format!(
-                    "The image was generated and is shown to the user ({}×{}, {}, seed {}). Prompt used: {}",
-                    g.width, g.height, g.model, g.seed, g.prompt
-                ),
-                display: json!({
-                    "kind": "image", "file": g.file, "width": g.width, "height": g.height, "seed": g.seed, "prompt": g.prompt,
-                    "negative": g.negative, "model": g.model, "elapsed_ms": g.elapsed_ms, "unloaded_chat_model": g.unloaded_chat_model,
-                }),
-                ok: true,
-            })
+            let mut g = crate::imagegen::generate(ctx.app, ctx.chat_id, call_id, req, ctx.cancel).await?;
+            if extra > 0 {
+                g.notes.push(format!("{extra} more prompt(s) were left out: at most {} pictures per call", crate::imagegen::MAX_BATCH));
+            }
+            Ok(image_output(&g))
         }
         "report_findings" => {
             let folder = ctx.project.map(|p| p.folder.clone());
@@ -666,6 +715,20 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `generate_image` prompts: a list, one string, a JSON string or an old single `prompt`; at most MAX_BATCH.
+    #[test]
+    fn image_prompts_take_lists_strings_and_old_calls() {
+        let (p, extra) = image_prompts(&json!({"prompts": ["a cat", "a dog", " "]}));
+        assert_eq!((p, extra), (vec!["a cat".to_string(), "a dog".to_string()], 0));
+        assert_eq!(image_prompts(&json!({"prompt": "a fox"})).0, vec!["a fox"]);
+        assert_eq!(image_prompts(&json!({"prompts": "a fox"})).0, vec!["a fox"]);
+        assert_eq!(image_prompts(&json!({"prompts": "[\"a\", \"b\"]"})).0, vec!["a", "b"]);
+        let many: Vec<String> = (0..13).map(|i| format!("p{i}")).collect();
+        let (p, extra) = image_prompts(&json!({"prompts": many}));
+        assert_eq!((p.len(), extra), (crate::imagegen::MAX_BATCH, 3));
+        assert!(image_prompts(&json!({})).0.is_empty());
+    }
 
     /// The field case: "Develop what is written inside the TODO.txt", whose lines link the reference repo.
     #[test]

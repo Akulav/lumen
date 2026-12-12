@@ -816,10 +816,12 @@ impl Lumen {
             .when_some(l.tool.clone().filter(|t| t["name"] == "generate_image"), |d, tool| {
                 let label = tool["image_label"].as_str().unwrap_or("Preparing the image…").to_string();
                 let frac = tool["image_frac"].as_f64();
-                let prompt: String = match &tool["arguments"] {
-                    Value::String(s) => serde_json::from_str::<Value>(s).ok().and_then(|v| v["prompt"].as_str().map(str::to_string)).unwrap_or_default(),
-                    v => v["prompt"].as_str().unwrap_or("").to_string(),
-                };
+                let done: Vec<String> = tool["image_done"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
+                let prompts = call_prompts(&tool["arguments"]);
+                let title = if prompts.len() > 1 { format!("Generating {} images", prompts.len()) } else { "Generating an image".to_string() };
+                // the prompt being painted now
+                let prompt = prompts.get(done.len()).or(prompts.last()).cloned().unwrap_or_default();
+                let dir = self.st.paths.attachments.clone();
                 d.child(
                     div()
                         .w_full()
@@ -831,14 +833,20 @@ impl Lumen {
                         .bg(t.surface)
                         .border_1()
                         .border_color(t.line)
-                        .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(icon("image", 16., t.accent)).child("Generating an image").child(div().flex_1()).when_some(frac, |d, f| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("{:.0}%", f * 100.)))))
+                        .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(icon("image", 16., t.accent)).child(title).child(div().flex_1()).when_some(frac, |d, f| d.child(div().text_size(px(12.)).text_color(t.text3).child(format!("{:.0}%", f * 100.)))))
                         .child(match frac {
                             Some(f) => widgets::bar(t, f as f32, t.accent).into_any_element(),
                             // (downloading / loading: an indeterminate pulse)
                             None => widgets::bar(t, 0.04, t.glow).into_any_element(),
                         })
                         .child(div().text_size(px(12.5)).text_color(t.text2).child(label))
-                        .when(!prompt.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(prompt.chars().take(300).collect::<String>()))),
+                        .when(!prompt.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(prompt.chars().take(300).collect::<String>())))
+                        // the pictures of the batch already finished
+                        .when(!done.is_empty(), |d| {
+                            d.child(div().flex().flex_wrap().gap(px(6.)).children(done.iter().map(|f| {
+                                div().size(px(72.)).rounded(px(8.)).overflow_hidden().border_1().border_color(t.line).child(gpui::img(dir.join(f)).size_full().object_fit(gpui::ObjectFit::Cover))
+                            })))
+                        }),
                 )
             })
             .when_some(l.tool.clone().filter(|t| t["name"] != "generate_image"), |d, tool| {
@@ -1037,9 +1045,31 @@ fn is_image_msg(m: &Message) -> bool {
     m.role == "tool" && m.meta["display"]["kind"] == "image"
 }
 
+/// The prompts of a `generate_image` call as the model sent them (arguments may arrive as a JSON string;
+/// older calls had one `prompt`).
+fn call_prompts(args: &Value) -> Vec<String> {
+    let a = match args {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        v => v.clone(),
+    };
+    let mut v: Vec<String> = match &a["prompts"] {
+        Value::Array(x) => x.iter().filter_map(|p| p.as_str().map(str::to_string)).collect(),
+        Value::String(s) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    if let Some(p) = a["prompt"].as_str() {
+        v.insert(0, p.to_string());
+    }
+    v
+}
+
 impl Lumen {
     /// A generated image: the picture at reading width, what made it, and actions.
-    fn render_image(&mut self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_image(&mut self, m: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let images = m.meta["display"]["images"].as_array().cloned().unwrap_or_default();
+        if images.len() > 1 {
+            return self.render_image_batch(m, &images, cx).into_any_element();
+        }
         let t = self.theme;
         let d = m.meta["display"].clone();
         let file = d["file"].as_str().unwrap_or("").to_string();
@@ -1111,6 +1141,85 @@ impl Lumen {
                     ),
             )
             .when(open, |d| d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).text_size(px(12.5)).text_color(t.text2).child(prompt)))
+            .into_any_element()
+    }
+
+    /// Several pictures from one call: a wrapping row of tiles (each opens full size), shared actions,
+    /// and the numbered prompts on demand.
+    fn render_image_batch(&mut self, m: &Message, images: &[Value], cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let d = &m.meta["display"];
+        let n = images.len();
+        let (w, h) = (images[0]["width"].as_f64().unwrap_or(1024.), images[0]["height"].as_f64().unwrap_or(1024.));
+        let secs: f64 = images.iter().filter_map(|i| i["elapsed_ms"].as_f64()).sum::<f64>() / 1000.;
+        let info = format!("{} · {n} images · {}×{}{}", d["model"].as_str().unwrap_or("image"), w as u32, h as u32, if secs > 0. { format!(" · {secs:.0}s") } else { String::new() });
+        let prompts: Vec<String> = images.iter().map(|i| i["prompt"].as_str().unwrap_or("").to_string()).collect();
+        let all = prompts.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("\n\n");
+        let notes: Vec<String> = d["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        let open = self.show_reasoning.contains(&m.id);
+        let key = m.id.clone();
+        // tiles 200 px high, keeping the pictures' shape
+        let tile_h = 200.;
+        let tile_w = (w * tile_h / h) as f32;
+        let dir = self.st.paths.attachments.clone();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().flex_wrap().gap(px(8.)).children(images.iter().enumerate().map(|(i, im)| {
+                let path = dir.join(im["file"].as_str().unwrap_or(""));
+                let p2 = path.clone();
+                div()
+                    .id(SharedString::from(format!("img-{}-{i}", m.id)))
+                    .w(px(tile_w))
+                    .h(px(tile_h as f32))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .tooltip(widgets::tip(vec![format!("Image {} · seed {} · open full size", i + 1, im["seed"])], t.dark))
+                    .on_click(move |_, _, _| {
+                        let _ = open::that_detached(&p2);
+                    })
+                    .child(gpui::img(path).size_full())
+            })))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(small_action("img-copy", &m.id, "copy", "Copy the prompts", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))))
+                    .child(small_action("img-folder", &m.id, "folder", "Show in their folder", t).on_click({
+                        let dir = dir.to_string_lossy().into_owned();
+                        move |_, _, _| {
+                            let _ = commands::open_path(dir.clone());
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("img-info-{}", m.id)))
+                            .ml(px(8.))
+                            .text_size(px(11.5))
+                            .text_color(t.text3)
+                            .cursor_pointer()
+                            .child(format!("{info} · {}", if open { "hide prompts ▾" } else { "prompts ▸" }))
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                if !me.show_reasoning.remove(&key) {
+                                    me.show_reasoning.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(notes.into_iter().map(|n| div().text_size(px(12.)).text_color(t.text3).child({
+                let mut c = n.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+            })))
+            .when(open, |d| {
+                d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).flex().flex_col().gap(px(6.)).text_size(px(12.5)).text_color(t.text2).children(prompts.into_iter().enumerate().map(|(i, p)| div().child(format!("{}. {p}", i + 1)))))
+            })
     }
 }
 
