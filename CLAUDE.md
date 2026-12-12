@@ -22,8 +22,9 @@ The owner wants every change to ship as a release. For **every** change set (fea
    - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|engine|settings[:tab]|about`
      opens that page first). Its `LumenData` sits next to the debug exe, so tests never touch a real install
    - backend behaviour reachable without a GPU model (web search, parsing, updater pieces…): call it for real once
-3. Commit as `Release vX.Y.Z: <short summary>`. Pushing (which publishes the release) stays the user's call; Claude's
-   shell can't authenticate to GitHub anyway – the user pushes from GitHub Desktop.
+3. At the end of every change set: commit as `Release vX.Y.Z: <short summary>`, then push `main` with `npm run
+   release` (put GitHub Desktop's git folder on PATH first; the push publishes the release). The owner asked for this;
+   don't wait to be asked.
 
 ## Build & run
 - `run.bat` (Windows) installs missing tools with winget (Rust, MSVC Build Tools, Inno Setup per user), builds
