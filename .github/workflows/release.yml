@@ -10,9 +10,7 @@ name: Release
 #   Lumen-macos-arm64.dmg    macOS: a disk image with Lumen.app (signed ad hoc) and an Applications shortcut to drag
 #                            it onto; an update replaces Lumen.app with the one inside
 #   lumen-linux-x64          Linux: the program; it installs itself (app menu entry) on its first start
-#   lumen-macos-arm64        macOS, for installs up to 0.26 only: the bare program their updater swaps into Lumen.app
-#                            (keep it until those have moved on; new installs come from the dmg)
-#   SHA256SUMS.txt           checksums of the four: an update refuses a file that doesn't match
+#   SHA256SUMS.txt           checksums of the three: an update refuses a file that doesn't match
 # (No zip or other extras: src-tauri/src/install.rs does the Linux install.)
 # The release notes are the version's section of CHANGELOG.md (scripts/release-notes.ps1).
 
@@ -96,8 +94,8 @@ jobs:
             # (Apple Silicon only; the linker gives an arm64 program the ad-hoc signature macOS needs to run it)
             os: macos-15
             bin: lumen
-            # (the disk image, and the bare program for the updater of installs up to 0.26; in ls order)
-            assets: Lumen-macos-arm64.dmg lumen-macos-arm64
+            # (the disk image is the only macOS file: it installs and it updates)
+            assets: Lumen-macos-arm64.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -116,10 +114,8 @@ jobs:
         run: |
           mkdir -p dist
           # (Windows has ONE file, the setup below: it installs and it updates. Linux: the program itself, which
-          # installs itself on its first start and is also what an update downloads. macOS: the disk image below,
-          # plus the bare program for older installs' updater)
+          # installs itself on its first start and is also what an update downloads. macOS: the disk image below)
           if [ "${{ runner.os }}" == "Linux" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-linux-x64; fi
-          if [ "${{ runner.os }}" == "macOS" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-macos-arm64; fi
       - name: macOS app and disk image (Lumen.app, ad hoc signed, in Lumen-macos-arm64.dmg with an Applications shortcut)
         if: runner.os == 'macOS'
         shell: bash
@@ -181,10 +177,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums (of the four files)
+      - name: Checksums (of the three files)
         run: |
           cd dist
-          test "$(ls | LC_ALL=C sort | tr '\n' ' ')" = "Lumen-macos-arm64.dmg Lumen-setup.exe lumen-linux-x64 lumen-macos-arm64 " || { ls; echo "::error::expected exactly the four release files"; exit 1; }
+          test "$(ls | LC_ALL=C sort | tr '\n' ' ')" = "Lumen-macos-arm64.dmg Lumen-setup.exe lumen-linux-x64 " || { ls; echo "::error::expected exactly the three release files"; exit 1; }
           sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Release notes from CHANGELOG.md
         shell: pwsh

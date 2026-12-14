@@ -48,11 +48,11 @@ The owner wants every change to ship as a release. For **every** change set (fea
   `check` (versions agree, tag `vX.Y.Z` not on GitHub yet) → `tests` (Windows + Ubuntu 22.04) → `build` (windows-latest,
   ubuntu-22.04, macos-15) → `release` (SHA256SUMS.txt, notes from CHANGELOG via `scripts/release-notes.ps1`, creates
   the tag, publishes; `-beta` versions are pre-releases). **Never create or push `v*` tags by hand.**
-- Exactly four files – per system the same file installs and updates (updater.rs `asset_name`): `Lumen-setup.exe`
-  (Windows, Inno Setup), `Lumen-macos-arm64.dmg` (Lumen.app + Applications shortcut, `hdiutil create`), `lumen-linux-x64`,
-  plus `lumen-macos-arm64` (the bare program, **only for the updater of macOS installs ≤ 0.26**, which swaps it into
-  their bundle; drop it once those are gone) and `SHA256SUMS.txt`. No zip or other extras (release.yml fails if any
-  appear). Keep these names: installed copies look for them.
+- Exactly one file per system – the same file installs and updates (updater.rs `asset_name`): `Lumen-setup.exe`
+  (Windows, Inno Setup), `Lumen-macos-arm64.dmg` (Lumen.app + Applications shortcut, `hdiutil create`) and
+  `lumen-linux-x64`, plus `SHA256SUMS.txt`. The bare `lumen-macos-arm64` (for the updater of macOS installs ≤ 0.26)
+  was dropped in 1.1.1. No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
+  look for them.
 - `.github/workflows/ci.yml`: every push/PR – versions agree, UI scripts parse, `cargo clippy -D warnings` + `cargo
   test` on Windows / Ubuntu 22.04 / macOS 15, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
   committed (`--locked`, `npm ci`); a new dependency's lockfile change goes in the same commit.

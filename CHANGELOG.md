@@ -7,6 +7,13 @@ pushed to `main`, GitHub Actions tags, builds and publishes the release.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-14
+
+### Changed
+- **One macOS file per release.** Releases no longer carry the bare `lumen-macos-arm64` program, kept until now only
+  for the updater of macOS installs up to 0.26: macOS gets `Lumen-macos-arm64.dmg` alone, which installs and updates.
+  A Mac still on 0.26 or older updates once by hand from the dmg.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

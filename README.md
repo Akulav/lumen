@@ -186,8 +186,7 @@ Closing the window ends Lumen and stops the engine. Starting Lumen while it alre
 2. Push to `main` (`npm run release` checks everything first).
 3. If no release with that version exists, the **Release** workflow tests and builds all three systems, tags the
    commit `vX.Y.Z` and publishes a GitHub release with exactly `Lumen-setup.exe`, `Lumen-macos-arm64.dmg`,
-   `lumen-linux-x64`, `lumen-macos-arm64` (the bare program, only for the updater of macOS installs up to 0.26) and
-   `SHA256SUMS.txt`. The **CI** workflow checks every push and pull request.
+   `lumen-linux-x64` and `SHA256SUMS.txt`: one file per system. The **CI** workflow checks every push and pull request.
 
 ### How updates are applied
 

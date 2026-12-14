@@ -115,5 +115,4 @@ writable does Lumen use the OS app-data folder.
 
 `package.json` holds the version. Pushing a version bump to `main` runs `.github/workflows/release.yml`: tests on
 Windows and Ubuntu, builds for Windows (Inno Setup), Linux and macOS, then a GitHub release with exactly
-`Lumen-setup.exe`, `Lumen-macos-arm64.dmg`, `lumen-linux-x64`, `lumen-macos-arm64` (for the updater of macOS
-installs up to 0.26) and `SHA256SUMS.txt`.
+`Lumen-setup.exe`, `Lumen-macos-arm64.dmg`, `lumen-linux-x64` and `SHA256SUMS.txt`: one file per system.

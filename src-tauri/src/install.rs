@@ -349,7 +349,7 @@ mod mac {
                 "Quit",
             ),
             MacLocation::Bare => (
-                "This file is how older Lumen installs update themselves.\n\nTo install Lumen, download Lumen-macos-arm64.dmg from the release page, open it and drag Lumen to Applications.",
+                "Lumen runs as an app, not as a bare program.\n\nTo install Lumen, download Lumen-macos-arm64.dmg from the release page, open it and drag Lumen to Applications.",
                 "Open the download page",
             ),
         };

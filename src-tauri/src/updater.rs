@@ -14,8 +14,8 @@
 //!   started again.
 //! - macOS: `Lumen-macos-arm64.dmg`, the disk image users drag Lumen.app from. It is attached (hidden,
 //!   read-only), its Lumen.app copied next to the running one, which is set aside as `.Lumen.app.old`
-//!   (removed at the next start) and replaced; then the new app is opened. The bare `lumen-macos-arm64` is
-//!   still published for installs up to 0.26, whose updater swaps that program into their bundle.
+//!   (removed at the next start) and replaced; then the new app is opened. (The bare `lumen-macos-arm64` that
+//!   installs up to 0.26 updated from is no longer published since 1.1.1: those update from the dmg by hand.)
 //!
 //! A copy built on this computer (…/target/… or the repository's dist folder) is never replaced.
 
