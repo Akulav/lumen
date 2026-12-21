@@ -1,198 +1,79 @@
+# Release: push a tag vX.Y.Z (the version in the version file) to publish a GitHub Release.
+#  1. ci.yml runs again: the checks, then the builds, which leave the release files as artifacts;
+#  2. the tag must equal the version file and CHANGELOG.md must have that version's section, which becomes the notes;
+#  3. SHA256SUMS.txt is made: the SHA-256 of every release file and of GitHub's two source archives;
+#  4. the release is created with the files and SHA256SUMS.txt; GitHub adds "Source code (zip)" and "(tar.gz)" itself.
+# The names in ASSETS are API: installed copies download their file by name and refuse it unless it matches its line
+# in SHA256SUMS.txt. Never rename them. This file is the same in every Akulav desktop-app repository; only NAME and
+# ASSETS change. The convention is in docs/RELEASING.md.
 name: Release
-
-# Publishes a release by itself: a push to main that changes the version in package.json (npm run version:bump,
-# commit, push) runs the checks and tests, builds Lumen for Windows, Linux and macOS (Apple Silicon), creates the tag
-# v<version> on that commit and publishes the release. A version that already has its tag is skipped, so nothing is
-# published twice. "Run workflow" on the Actions page does the same for the current version (e.g. after a failed run).
-#
-# One file per system, and the same file installs and updates (src-tauri/src/updater.rs downloads it):
-#   Lumen-setup.exe          Windows: the setup wizard (Inno Setup, src-tauri/installer/lumen.iss) - also the update
-#   Lumen-macos-arm64.dmg    macOS: a disk image with Lumen.app (signed ad hoc) and an Applications shortcut to drag
-#                            it onto; an update replaces Lumen.app with the one inside
-#   lumen-linux-x64          Linux: the program; it installs itself (app menu entry) on its first start
-#   SHA256SUMS.txt           checksums of the three: an update refuses a file that doesn't match
-# (No zip or other extras: src-tauri/src/install.rs does the Linux install.)
-# The release notes are the version's section of CHANGELOG.md (scripts/release-notes.ps1).
 
 on:
   push:
-    branches: [main]
-    # (this file too: a change to how releases are made publishes the current version if it isn't out yet)
-    paths: [package.json, .github/workflows/release.yml]
-  workflow_dispatch:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: write
 
-concurrency:
-  group: release
-  cancel-in-progress: false
+env:
+  NAME: Lumen
+  ASSETS: Lumen-setup.exe lumen-linux-x64 Lumen-macos-arm64.dmg
 
 jobs:
-  check:
-    name: New version?
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-      publish: ${{ steps.v.outputs.publish }}
-      prerelease: ${{ steps.v.outputs.prerelease }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: v
-        run: |
-          v="$(node -p "require('./package.json').version")"
-          c="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' src-tauri/Cargo.toml | head -n1)"
-          echo "package.json=$v Cargo.toml=$c"
-          test "$v" = "$c" || { echo "::error::package.json $v and src-tauri/Cargo.toml $c differ - use npm run version:bump"; exit 1; }
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          # (versions like 1.0.0-beta.1 become pre-releases)
-          case "$v" in *-*) echo "prerelease=true" ;; *) echo "prerelease=false" ;; esac >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$v" > /dev/null; then
-            echo "::notice::v$v is already released: nothing to publish (bump the version for a new release)"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  tests:
-    name: App tests (${{ matrix.os }})
-    needs: check
-    if: needs.check.outputs.publish == 'true'
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Linux libraries for the GPUI window (X11/Wayland, Vulkan, fonts)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-render0-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Rust tests
-        working-directory: src-tauri
-        run: cargo test --locked
-
-  build:
-    name: Build (${{ matrix.name }})
-    needs: tests
-    strategy:
-      matrix:
-        include:
-          - name: windows-x64
-            os: windows-latest
-            bin: lumen.exe
-            assets: Lumen-setup.exe   # (made by the setup step below: the only Windows file)
-          - name: linux-x64
-            # (the oldest supported Ubuntu: the program then also runs on older Linux systems)
-            os: ubuntu-22.04
-            bin: lumen
-            assets: lumen-linux-x64
-          - name: macos-arm64
-            # (Apple Silicon only; the linker gives an arm64 program the ad-hoc signature macOS needs to run it)
-            os: macos-15
-            bin: lumen
-            # (the disk image is the only macOS file: it installs and it updates)
-            assets: Lumen-macos-arm64.dmg
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Linux libraries for the GPUI window (X11/Wayland, Vulkan, fonts)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-render0-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Build the program (one self-contained file, with the GPUI window, icons and fonts inside)
-        working-directory: src-tauri
-        run: cargo build --release --locked
-      - name: Name it for the release
-        shell: bash
-        run: |
-          mkdir -p dist
-          # (Windows has ONE file, the setup below: it installs and it updates. Linux: the program itself, which
-          # installs itself on its first start and is also what an update downloads. macOS: the disk image below)
-          if [ "${{ runner.os }}" == "Linux" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-linux-x64; fi
-      - name: macOS app and disk image (Lumen.app, ad hoc signed, in Lumen-macos-arm64.dmg with an Applications shortcut)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          v="$(node -p "require('./package.json').version")"
-          stage="$RUNNER_TEMP/dmg"
-          app="$stage/Lumen.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp src-tauri/target/release/lumen "$app/Contents/MacOS/lumen"
-          chmod 755 "$app/Contents/MacOS/lumen"
-          sed "s/@VERSION@/$v/g" src-tauri/installer/Info.plist > "$app/Contents/Info.plist"
-          plutil -lint "$app/Contents/Info.plist"
-          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
-          # (no paid Apple certificate: an ad-hoc signature, which Apple Silicon needs to run the app at all)
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          ln -s /Applications "$stage/Applications"
-          # (hdiutil now and then fails with "Resource busy" on hosted runners: try again)
-          for try in 1 2 3; do
-            hdiutil create -volname Lumen -srcfolder "$stage" -fs HFS+ -format UDZO -ov dist/Lumen-macos-arm64.dmg && break
-            sleep 10
-          done
-          hdiutil verify dist/Lumen-macos-arm64.dmg
-          # the image must hold the app and the shortcut (what the user drags, and what an update copies out)
-          mnt="$RUNNER_TEMP/mnt"
-          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" dist/Lumen-macos-arm64.dmg
-          test -x "$mnt/Lumen.app/Contents/MacOS/lumen" && test -L "$mnt/Applications"
-          "$mnt/Lumen.app/Contents/MacOS/lumen" --version
-          codesign --verify --deep --strict "$mnt/Lumen.app"
-          hdiutil detach "$mnt"
-      - name: Windows setup wizard (Lumen-setup.exe, with its uninstaller)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          & $iscc /Qp "/DAppVersion=$v" "/DExe=$PWD\src-tauri\target\release\lumen.exe" "/O$PWD\dist" src-tauri\installer\lumen.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Exactly this system's files
-        shell: bash
-        run: |
-          ls -l dist
-          test "$(ls dist | LC_ALL=C sort | tr '\n' ' ')" = "${{ matrix.assets }} " || { echo "::error::dist must hold only ${{ matrix.assets }}"; exit 1; }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: dist/*
-          if-no-files-found: error
+  checks:
+    name: Checks and builds
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   release:
-    name: Publish the release
-    needs: [check, build]
+    name: Release
+    needs: checks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - name: Tag, version and changelog agree
+        run: bash .github/scripts/version.sh "$GITHUB_REF_NAME" > notes.md
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
-      - name: Checksums (of the three files)
+      - name: Exactly the release files
         run: |
-          cd dist
-          test "$(ls | LC_ALL=C sort | tr '\n' ' ')" = "Lumen-macos-arm64.dmg Lumen-setup.exe lumen-linux-x64 " || { ls; echo "::error::expected exactly the three release files"; exit 1; }
-          sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Release notes from CHANGELOG.md
-        shell: pwsh
-        run: ./scripts/release-notes.ps1 -Version "${{ needs.check.outputs.version }}" -OutFile notes.md
-      - name: Tag and publish (the tag v<version> is created on this commit)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.check.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: Lumen ${{ needs.check.outputs.version }}
-          body_path: notes.md
-          files: dist/*
-          fail_on_unmatched_files: true
-          prerelease: ${{ needs.check.outputs.prerelease }}
-          make_latest: ${{ needs.check.outputs.prerelease != 'true' }}
+          want="$(printf '%s\n' $ASSETS | LC_ALL=C sort | xargs)"
+          have="$(ls dist | LC_ALL=C sort | xargs)"
+          [ "$have" = "$want" ] || { ls -l dist; echo "::error::the builds left \"$have\", expected \"$want\""; exit 1; }
+      - name: SHA256SUMS.txt (the release files and the source archives)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME#v}"
+          mkdir -p src
+          # the source archives exactly as the release page will serve them (the tag exists, so they do already)
+          for ext in tar.gz zip; do
+            curl -fsSL --retry 5 --retry-delay 3 -H "Authorization: Bearer $GH_TOKEN" -o "src/$name.$ext" \
+              "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.$ext"
+          done
+          { (cd dist && sha256sum $ASSETS); (cd src && sha256sum "$name.tar.gz" "$name.zip"); } > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Downloads in the notes
+        run: |
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          {
+            echo
+            echo "### Downloads"
+            echo
+            for f in $ASSETS; do echo "- [$f]($base/$f)"; done
+            echo "- Source code (zip, tar.gz): below"
+            echo
+            echo "[SHA256SUMS.txt]($base/SHA256SUMS.txt) has the SHA-256 of each; check a download with \`sha256sum -c SHA256SUMS.txt --ignore-missing\`."
+          } >> notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(); for f in $ASSETS; do files+=("dist/$f"); done
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$NAME $GITHUB_REF_NAME" --notes-file notes.md \
+            "${files[@]}" SHA256SUMS.txt

@@ -22,9 +22,9 @@ The owner wants every change to ship as a release. For **every** change set (fea
    - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|engine|settings[:tab]|about`
      opens that page first). Its `LumenData` sits next to the debug exe, so tests never touch a real install
    - backend behaviour reachable without a GPU model (web search, parsing, updater pieces…): call it for real once
-3. At the end of every change set: commit as `Release vX.Y.Z: <short summary>`, then push `main` with `npm run
-   release` (put GitHub Desktop's git folder on PATH first; the push publishes the release). The owner asked for this;
-   don't wait to be asked.
+3. At the end of every change set: commit as `vX.Y.Z: <short summary>`, then `npm run release` (put GitHub Desktop's
+   git folder on PATH first): it pushes `main` and the tag `vX.Y.Z`, and the tag publishes the release. The owner
+   asked for this; don't wait to be asked.
 
 ## Build & run
 - `run.bat` (Windows) installs missing tools with winget (Rust, MSVC Build Tools, Inno Setup per user), builds
@@ -39,25 +39,25 @@ The owner wants every change to ship as a release. For **every** change set (fea
 - Rust lives in `%USERPROFILE%\.cargo\bin`. git is not on PATH: use GitHub Desktop's
   `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`.
 
-## Releases (like github.com/Akulav/ai-girlfriend)
+## Releases (the convention shared by every Akulav app: docs/RELEASING.md)
 - `package.json` is the source of truth; `src-tauri/Cargo.toml` must match (`npm run version:bump` keeps both and
   `Cargo.lock` in sync, and turns `[Unreleased]` into `[X.Y.Z] - date`).
-- Flow: bump → commit `Release vX.Y.Z: …` → push `main` (`npm run release` checks versions, notes, clean tree, tag not
-  yet on GitHub, then pushes; `-NoPush` only checks).
-- `.github/workflows/release.yml` (push to main touching `package.json` or the workflow, or "Run workflow"):
-  `check` (versions agree, tag `vX.Y.Z` not on GitHub yet) → `tests` (Windows + Ubuntu 22.04) → `build` (windows-latest,
-  ubuntu-22.04, macos-15) → `release` (SHA256SUMS.txt, notes from CHANGELOG via `scripts/release-notes.ps1`, creates
-  the tag, publishes; `-beta` versions are pre-releases). **Never create or push `v*` tags by hand.**
+- Flow: bump → commit `vX.Y.Z: …` → `npm run release` (checks versions, notes, clean tree, tag not yet on GitHub, then
+  pushes `main`, tags `vX.Y.Z` and pushes the tag; `-NoPush` only checks).
+- `.github/workflows/release.yml` (on a pushed `vX.Y.Z` tag): `ci.yml` again, including the tag-only `build` jobs
+  (windows-latest, ubuntu-22.04, macos-15) → the tag must equal the version and the CHANGELOG section must exist
+  (`.github/scripts/version.sh`, its notes) → exactly the 3 files → `SHA256SUMS.txt` (also the source archives) →
+  release. Plain `X.Y.Z` versions only. Tag only the release commit (`npm run release` does it).
 - Exactly one file per system – the same file installs and updates (updater.rs `asset_name`): `Lumen-setup.exe`
   (Windows, Inno Setup), `Lumen-macos-arm64.dmg` (Lumen.app + Applications shortcut, `hdiutil create`) and
   `lumen-linux-x64`, plus `SHA256SUMS.txt`. The bare `lumen-macos-arm64` (for the updater of macOS installs ≤ 0.26)
   was dropped in 1.1.1. No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
   look for them.
-- `.github/workflows/ci.yml`: every push/PR – versions agree, UI scripts parse, `cargo clippy -D warnings` + `cargo
+- `.github/workflows/ci.yml`: every push/PR – `version.sh`, package.json and Cargo.toml agree, `cargo clippy -D warnings` + `cargo
   test` on Windows / Ubuntu 22.04 / macOS 15, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
   committed (`--locked`, `npm ci`); a new dependency's lockfile change goes in the same commit.
 - Workflows use only maintained actions: checkout, setup-node, dtolnay/rust-toolchain, Swatinem/rust-cache,
-  upload-artifact, download-artifact, softprops/action-gh-release.
+  upload-artifact, download-artifact; the release is created with `gh release create`.
 
 ## Install & update
 - **Windows**: `src-tauri/installer/lumen.iss` (Inno Setup 6, per user, English only since 0.22; wizard pictures from `scripts\installer-images.ps1`). Default folder
@@ -127,9 +127,10 @@ The owner wants every change to ship as a release. For **every** change set (fea
 ## Layout
 ```
 run.bat, scripts/build.ps1   one-click Windows build (toolchain auto-install, Inno Setup)
-scripts/bump-version.ps1     version bump; release.ps1 pre-release checks + push; release-notes.ps1 CHANGELOG section
+scripts/bump-version.ps1     version bump; release.ps1 pre-release checks + push main and the tag; release-notes.ps1 CHANGELOG section
 scripts/installer-images.ps1 setup wizard pictures
-.github/workflows/           ci.yml (3-OS checks), release.yml (tests → 3 builds → tag + release)
+.github/workflows/           ci.yml (3-OS checks; the 3 builds on a tag), release.yml (on a vX.Y.Z tag: ci.yml → release)
+.github/scripts/version.sh   the version check shared by every Akulav repository
 src-tauri/assets/            icons/*.svg (UI line icons), fonts/ (Inter, Linux/macOS), logo.png – embedded in the exe
 src-tauri/installer/         lumen.iss, wizard-*.bmp (Windows setup); Info.plist (macOS app)
 src-tauri/src/

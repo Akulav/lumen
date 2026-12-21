@@ -8,9 +8,10 @@
 
 No cloud. No telemetry. No setup to babysit. One file per system that installs and updates itself.
 
-[![Latest release](https://img.shields.io/github/v/release/Akulav/lumen?style=for-the-badge&label=release&color=e5383b)](https://github.com/Akulav/lumen/releases/latest)
+[![Version](https://img.shields.io/github/v/release/Akulav/lumen?style=for-the-badge&label=version&color=8b5cf6)](CHANGELOG.md)
 [![Downloads](https://img.shields.io/github/downloads/Akulav/lumen/total?style=for-the-badge&color=f4b740)](https://github.com/Akulav/lumen/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/Akulav/lumen/release.yml?branch=main&style=for-the-badge&label=build)](https://github.com/Akulav/lumen/actions/workflows/release.yml)
+[![Commits](https://img.shields.io/github/last-commit/Akulav/lumen/main?style=for-the-badge&label=updated)](https://github.com/Akulav/lumen/commits/main)
+[![Build](https://img.shields.io/github/actions/workflow/status/Akulav/lumen/ci.yml?branch=main&style=for-the-badge&label=build)](https://github.com/Akulav/lumen/actions/workflows/ci.yml)
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)
@@ -21,6 +22,8 @@ No cloud. No telemetry. No setup to babysit. One file per system that installs a
 [Download](#%EF%B8%8F-download) · [Features](#-features) · [Getting started](#-getting-started) · [MCP servers](#-mcp-servers) · [Data](#-where-your-data-lives) · [Privacy](#-privacy-and-safety) · [Docs](#-documentation)
 
 ### [⬇ Download the latest release](https://github.com/Akulav/lumen/releases/latest)
+
+<sub>Every version is a <a href="https://github.com/Akulav/lumen/releases">GitHub Release</a> with one file per system, its source archives (.zip, .tar.gz) and <code>SHA256SUMS.txt</code> with the SHA-256 checksum of each.</sub>
 
 </div>
 
@@ -181,12 +184,13 @@ Closing the window ends Lumen and stops the engine. Starting Lumen while it alre
 
 ### Publishing a release
 
-1. Note changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), then `npm run version:bump`
-   (`patch` | `minor` | `major`; keeps `package.json`, `src-tauri/Cargo.toml` and `Cargo.lock` in sync).
-2. Push to `main` (`npm run release` checks everything first).
-3. If no release with that version exists, the **Release** workflow tests and builds all three systems, tags the
-   commit `vX.Y.Z` and publishes a GitHub release with exactly `Lumen-setup.exe`, `Lumen-macos-arm64.dmg`,
-   `lumen-linux-x64` and `SHA256SUMS.txt`: one file per system. The **CI** workflow checks every push and pull request.
+Releases follow the convention shared by every Akulav app ([docs/RELEASING.md](docs/RELEASING.md)):
+
+1. Note changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), then `npm run version:bump` (`patch` | `minor` | `major`; keeps `package.json`, `src-tauri/Cargo.toml` and `Cargo.lock` in sync).
+2. Commit as `vX.Y.Z: …`, tag `vX.Y.Z` and push the commit and the tag (`npm run release` checks everything first, then does both).
+3. The tag runs [`release.yml`](.github/workflows/release.yml): the checks and builds in
+   [`ci.yml`](.github/workflows/ci.yml) run again, then a GitHub release is published with exactly `Lumen-setup.exe`, `lumen-linux-x64` and `Lumen-macos-arm64.dmg`,
+   plus `SHA256SUMS.txt` (which also covers the source archives). The notes come from the changelog.
 
 ### How updates are applied
 
@@ -215,6 +219,8 @@ The llama.cpp engine is offered the same way. A copy built from source never rep
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – how the app is put together: processes, modules, data flow, security.
 - [CHANGELOG.md](CHANGELOG.md) – what changed in each release.
+- [docs/API.md](docs/API.md): the API reference: the local OpenAI-compatible API, MCP servers, the tools the model can call, the data folder and the update check
+- [docs/RELEASING.md](docs/RELEASING.md): versions, the changelog, and how a tag becomes a GitHub release with checksums
 
 ## 🙏 Credits
 

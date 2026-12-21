@@ -1,22 +1,36 @@
+# CI: checks on every push to main and every pull request on all three systems (package.json and src-tauri/Cargo.toml
+# agree, Clippy without warnings, the tests, the Windows setup compiles). release.yml runs it again for a tag, and
+# then the three release builds run too: their files are the artifacts it publishes. "Version" is the same in every
+# Akulav repository (docs/RELEASING.md).
 name: CI
-
-# Checks every push to main and every pull request on all three systems: the versions agree,
-# the app (GPUI window + Rust backend) passes clippy (no warnings) and its tests, and the Windows setup compiles.
-# Releases are made by release.yml.
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   version:
-    name: Versions agree
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: The version file and CHANGELOG.md agree
+        run: bash .github/scripts/version.sh
+
+
+  same-version:
+    name: package.json and Cargo.toml agree
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,3 +73,97 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc /Qp "/DAppVersion=0.0.0" "/DExe=$PWD\target\debug\lumen.exe" "/O$env:RUNNER_TEMP" installer\lumen.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # --- Release builds (only when release.yml runs this for a tag) ----------
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [version, app]
+    if: github.ref_type == 'tag'
+    strategy:
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            bin: lumen.exe
+            assets: Lumen-setup.exe   # (made by the setup step below: the only Windows file)
+          - name: linux-x64
+            # (the oldest supported Ubuntu: the program then also runs on older Linux systems)
+            os: ubuntu-22.04
+            bin: lumen
+            assets: lumen-linux-x64
+          - name: macos-arm64
+            # (Apple Silicon only; the linker gives an arm64 program the ad-hoc signature macOS needs to run it)
+            os: macos-15
+            bin: lumen
+            # (the disk image is the only macOS file: it installs and it updates)
+            assets: Lumen-macos-arm64.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries for the GPUI window (X11/Wayland, Vulkan, fonts)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-render0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Build the program (one self-contained file, with the GPUI window, icons and fonts inside)
+        working-directory: src-tauri
+        run: cargo build --release --locked
+      - name: Name it for the release
+        shell: bash
+        run: |
+          mkdir -p dist
+          # (Windows has ONE file, the setup below: it installs and it updates. Linux: the program itself, which
+          # installs itself on its first start and is also what an update downloads. macOS: the disk image below)
+          if [ "${{ runner.os }}" == "Linux" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-linux-x64; fi
+      - name: macOS app and disk image (Lumen.app, ad hoc signed, in Lumen-macos-arm64.dmg with an Applications shortcut)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(node -p "require('./package.json').version")"
+          stage="$RUNNER_TEMP/dmg"
+          app="$stage/Lumen.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp src-tauri/target/release/lumen "$app/Contents/MacOS/lumen"
+          chmod 755 "$app/Contents/MacOS/lumen"
+          sed "s/@VERSION@/$v/g" src-tauri/installer/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          # (no paid Apple certificate: an ad-hoc signature, which Apple Silicon needs to run the app at all)
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ln -s /Applications "$stage/Applications"
+          # (hdiutil now and then fails with "Resource busy" on hosted runners: try again)
+          for try in 1 2 3; do
+            hdiutil create -volname Lumen -srcfolder "$stage" -fs HFS+ -format UDZO -ov dist/Lumen-macos-arm64.dmg && break
+            sleep 10
+          done
+          hdiutil verify dist/Lumen-macos-arm64.dmg
+          # the image must hold the app and the shortcut (what the user drags, and what an update copies out)
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" dist/Lumen-macos-arm64.dmg
+          test -x "$mnt/Lumen.app/Contents/MacOS/lumen" && test -L "$mnt/Applications"
+          "$mnt/Lumen.app/Contents/MacOS/lumen" --version
+          codesign --verify --deep --strict "$mnt/Lumen.app"
+          hdiutil detach "$mnt"
+      - name: Windows setup wizard (Lumen-setup.exe, with its uninstaller)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          & $iscc /Qp "/DAppVersion=$v" "/DExe=$PWD\src-tauri\target\release\lumen.exe" "/O$PWD\dist" src-tauri\installer\lumen.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exactly this system's files
+        shell: bash
+        run: |
+          ls -l dist
+          test "$(ls dist | LC_ALL=C sort | tr '\n' ' ')" = "${{ matrix.assets }} " || { echo "::error::dist must hold only ${{ matrix.assets }}"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error

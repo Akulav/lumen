@@ -1,10 +1,10 @@
-# Ships a release: verifies what the Release workflow will check, then pushes the branch.
-# GitHub Actions (.github/workflows/release.yml) sees a package.json version without a tag on main,
-# builds the exe + installer, creates the tag vX.Y.Z and publishes the release. No local tag is needed.
+# Ships a release: verifies what the Release workflow will check, pushes main, then tags vX.Y.Z and
+# pushes the tag. The tag starts .github/workflows/release.yml (checks, the 3 builds, SHA256SUMS.txt,
+# the release). See docs/RELEASING.md.
 #
 #   1. npm run version:bump [patch|minor|major|x.y.z]   (bumps package.json + Cargo.toml, adds CHANGELOG entry)
 #   2. describe the release in CHANGELOG.md, commit it  ("Release vX.Y.Z")
-#   3. npm run release                                    (this script; or just push main from GitHub Desktop)
+#   3. npm run release                                    (this script)
 param([switch]$NoPush)
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
@@ -34,11 +34,15 @@ if ($branch -ne "main") { throw "releases are published from main (you are on $b
 if ($LASTEXITCODE -eq 0) { throw "$tag is already released - bump the version first" }
 
 if ($NoPush) {
-    Write-Host "Ready: $tag on main. Push main (git push origin main, or Push origin in GitHub Desktop) to release it." -ForegroundColor Yellow
+    Write-Host "Ready: $tag on main. Run without -NoPush to push main and the tag." -ForegroundColor Yellow
     exit 0
 }
-Write-Host "Pushing main ($((& $git rev-parse --short HEAD).Trim())) - the Release workflow will tag and publish $tag" -ForegroundColor Cyan
+Write-Host "Pushing main ($((& $git rev-parse --short HEAD).Trim())) and $tag" -ForegroundColor Cyan
 & $git push origin main
-if ($LASTEXITCODE -ne 0) { throw "git push failed - push main from GitHub Desktop instead; the workflow does the rest" }
+if ($LASTEXITCODE -ne 0) { throw "git push failed" }
+& $git tag $tag
+if ($LASTEXITCODE -ne 0) { throw "could not create $tag" }
+& $git push origin $tag
+if ($LASTEXITCODE -ne 0) { throw "pushing $tag failed - retry with: git push origin $tag" }
 Write-Host "`nPushed. The Release workflow is now building ${tag}:" -ForegroundColor Green
 Write-Host "  https://github.com/Akulav/lumen/actions"
