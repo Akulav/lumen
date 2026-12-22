@@ -1,5 +1,5 @@
 # Ships a release: verifies what the Release workflow will check, pushes main, then tags vX.Y.Z and
-# pushes the tag. The tag starts .github/workflows/release.yml (checks, the 3 builds, SHA256SUMS.txt,
+# pushes the tag. The tag starts .github/workflows/release.yml (checks, the 2 builds, checksums,
 # the release). See docs/RELEASING.md.
 #
 #   1. npm run version:bump [patch|minor|major|x.y.z]   (bumps package.json + Cargo.toml, adds CHANGELOG entry)

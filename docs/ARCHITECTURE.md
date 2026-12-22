@@ -58,8 +58,8 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 | `mcp.rs` | MCP client: config parsing, stdio and Streamable HTTP transports, tool listing and calls |
 | `metrics.rs` | 1 s sampler (RAM, VRAM, GPU/CPU, server counters), idle unload, crash detection |
 | `updater.rs` | update checks and installs (Lumen and llama.cpp) |
-| `install.rs` | Linux self-install, `--here`, `--uninstall`; macOS: "drag Lumen to Applications" check |
-| `macos.rs` | where a macOS Lumen.app runs from, and the update from the disk image |
+| `install.rs` | Linux self-install, `--here`, `--uninstall` |
+| `macos.rs` | macOS app bundle handling, from when macOS builds were published (up to 1.1.2) |
 | `win.rs` / `unix.rs` | platform specifics (`mod platform`) |
 
 ## Hardware
@@ -100,19 +100,18 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
   from web pages or MCP results.
 - **Local servers**: llama-server listens on `127.0.0.1` and requires a random per-run API key (`--api-key`), so
   other programs and web pages can't drive the model.
-- **Downloads**: Lumen updates must match the release's `SHA256SUMS.txt`; the llama.cpp engine must match the
+- **Downloads**: Lumen updates must match the release's checksums; the llama.cpp engine must match the
   SHA-256 GitHub publishes for the asset (a release without one is skipped); models and the embedding model are
   checked against Hugging Face's LFS SHA-256. A mismatching file is deleted.
 
 ## Storage
 
-Everything lives in `LumenData` next to the program (macOS: next to `Lumen.app`, except in Applications, where
-it is `~/Library/Application Support/Lumen`): `models/`, `runtime/`,
+Everything lives in `LumenData` next to the program: `models/`, `runtime/`,
 `data/` (SQLite database, settings, backups for Undo), `logs/` and `instance.port` (single instance). Only when that folder isn't
 writable does Lumen use the OS app-data folder.
 
 ## Releases
 
-`package.json` holds the version. Pushing a version bump to `main` runs `.github/workflows/release.yml`: tests on
-Windows and Ubuntu, builds for Windows (Inno Setup), Linux and macOS, then a GitHub release with exactly
-`Lumen-setup.exe`, `Lumen-macos-arm64.dmg`, `lumen-linux-x64` and `SHA256SUMS.txt`: one file per system.
+`package.json` holds the version. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: tests on
+Windows and Ubuntu, builds for Windows (Inno Setup) and Linux, then a GitHub release with
+`lumen-X.Y.Z-windows-x64-setup.exe`, `lumen-X.Y.Z-linux-x64` and `lumen-X.Y.Z-SHA256SUMS.txt` ([RELEASING.md](RELEASING.md)).

@@ -102,7 +102,7 @@ lumen [--version] [--here] [--install-dir <folder>] [--uninstall [--delete-data]
 | `--delete-data` | With `--uninstall`: also delete the data |
 | `--after-update` | Internal: passed after an update swapped the program in place |
 
-On Windows, the setup installs and uninstalls; macOS uses `Lumen.app` from the `.dmg`.
+On Windows, the setup installs and uninstalls.
 
 ## Environment variables
 
@@ -146,12 +146,11 @@ Chats, models and files never leave the computer except as part of those request
 
 20 s after start and every 6 hours (Settings → About can turn it off), or with **Check now**: the latest release of
 `Akulav/lumen`, its tag compared as SemVer after dropping `v`. The download must match its line in the release's
-`SHA256SUMS.txt`; if the download or the checksum fails, nothing changes.
+checksums; if the download or the checksum fails, nothing changes.
 
 - **Windows:** `Lumen-setup.exe` runs on this install's folder with `/SILENT`; Lumen exits and the setup replaces the
   program (LumenData stays) and starts it again.
-- **Linux:** `lumen-linux-x64` is swapped in (the old one kept as `.old` until the next start) and started again.
-- **macOS:** the `.dmg` is mounted read-only, its `Lumen.app` copied beside the running one and swapped in (the old one kept as `.Lumen.app.old` and restored if anything fails), then Lumen starts again.
+- **Linux:** the program is swapped in (the old one kept as `.old` until the next start) and started again.
 
 A copy built from source never updates itself, and nothing installs without your confirmation in the window. The
 same check offers newer llama.cpp builds, installed while the model keeps running and swapped in between replies.
@@ -162,7 +161,6 @@ Their names are API: installed copies look for them. They never change.
 
 | File | System |
 |---|---|
-| `Lumen-setup.exe` | Windows x64: Inno Setup, installs and updates |
-| `lumen-linux-x64` | Linux x64: the program, installs itself |
-| `Lumen-macos-arm64.dmg` | macOS on Apple silicon |
-| `SHA256SUMS.txt` | SHA-256 of all three and of the source archives (`lumen-X.Y.Z.zip`, `.tar.gz`) |
+| `lumen-X.Y.Z-windows-x64-setup.exe` | Windows x64: Inno Setup, installs and updates |
+| `lumen-X.Y.Z-linux-x64` | Linux x64: the program, installs itself |
+| `lumen-X.Y.Z-SHA256SUMS.txt` | SHA-256 of both and of the source archives (`lumen-X.Y.Z.zip`, `.tar.gz`) |

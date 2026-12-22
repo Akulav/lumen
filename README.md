@@ -15,7 +15,6 @@ No cloud. No telemetry. No setup to babysit. One file per system that installs a
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)
-![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=flat-square&logo=apple&logoColor=white)
 ![Rust](https://img.shields.io/badge/made%20with-Rust%20%2B%20GPUI-B7410E?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-source--available-5c6270?style=flat-square)
 
@@ -23,7 +22,7 @@ No cloud. No telemetry. No setup to babysit. One file per system that installs a
 
 ### [⬇ Download the latest release](https://github.com/Akulav/lumen/releases/latest)
 
-<sub>Every version is a <a href="https://github.com/Akulav/lumen/releases">GitHub Release</a> with one file per system, its source archives (.zip, .tar.gz) and <code>SHA256SUMS.txt</code> with the SHA-256 checksum of each.</sub>
+<sub>Every version is a <a href="https://github.com/Akulav/lumen/releases">GitHub Release</a> with one file per system, its source archives (.zip, .tar.gz) and their SHA-256 checksums.</sub>
 
 </div>
 
@@ -35,11 +34,10 @@ One file per system. The same file installs Lumen the first time and updates it 
 
 | Platform | File | Notes |
 | :-- | :-- | :-- |
-| 🪟 **Windows 10 / 11** (x64) | [`Lumen-setup.exe`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-setup.exe) | Asks where to install. No admin rights needed. |
-| 🐧 **Linux** (x64) | [`lumen-linux-x64`](https://github.com/Akulav/lumen/releases/latest/download/lumen-linux-x64) | X11 or Wayland desktop, Vulkan-capable graphics driver |
-| 🍎 **macOS** (Apple Silicon) | [`Lumen-macos-arm64.dmg`](https://github.com/Akulav/lumen/releases/latest/download/Lumen-macos-arm64.dmg) | macOS 11+. Open it and drag Lumen to Applications. |
+| 🪟 **Windows 10 / 11** (x64) | [`lumen-X.Y.Z-windows-x64-setup.exe`](https://github.com/Akulav/lumen/releases/latest) | Asks where to install. No admin rights needed. |
+| 🐧 **Linux** (x64) | [`lumen-X.Y.Z-linux-x64`](https://github.com/Akulav/lumen/releases/latest) | X11 or Wayland desktop, Vulkan-capable graphics driver |
 
-Every release also ships `SHA256SUMS.txt` so you can verify your download.
+Every release also has `lumen-X.Y.Z-SHA256SUMS.txt`, so you can check your download.
 
 ## ✨ Features
 
@@ -90,7 +88,7 @@ Every release also ships `SHA256SUMS.txt` so you can verify your download.
 ## 🚀 Getting started
 
 ### Windows
-1. Download **`Lumen-setup.exe`** and run it.
+1. Download **`lumen-X.Y.Z-windows-x64-setup.exe`** and run it.
 2. Pick the install folder (default `%LOCALAPPDATA%\Lumen`, any folder you can write to works, e.g. `D:\AI\Lumen`;
    models of 5–20 GB go there too). It adds Start-menu and (optional) Desktop shortcuts and an entry in
    *Settings → Apps*.
@@ -100,19 +98,12 @@ Uninstall from *Settings → Apps*. The uninstaller asks whether to delete `Lume
 
 ### Linux
 ```bash
-chmod +x lumen-linux-x64
-./lumen-linux-x64
+chmod +x lumen-*-linux-x64
+./lumen-*-linux-x64
 ```
 It asks for an install folder with your system's folder picker (default `~/.local/share/lumen`; or pass
 `--install-dir <folder>`), copies itself there and adds an app-menu entry. Cancelling runs it from where it is.
 Running a newer download later updates the installed copy in its folder. Uninstall with `<folder>/lumen --uninstall`.
-
-### macOS (Apple Silicon)
-Open `Lumen-macos-arm64.dmg` and drag **Lumen** onto the **Applications** folder next to it, then start Lumen from
-Launchpad or Applications. Lumen is signed ad hoc, not by an Apple developer account, so the first start may be
-refused ("Apple could not verify…"): open *System Settings → Privacy & Security* and click **Open Anyway** (once).
-Its data goes to `~/Library/Application Support/Lumen`. Uninstall by dragging Lumen.app to the Bin (delete that
-folder too to remove models and chats).
 
 ### First chat
 1. **Start Lumen.** It downloads the llama.cpp engine (about 100 MB) on its own.
@@ -146,9 +137,7 @@ In **Settings → MCP servers**, paste servers in the usual `mcpServers` JSON fo
 **In the install folder you chose**, in `LumenData` next to the program. Install on `D:\AI\Lumen` and every model,
 chat and the engine go to `D:\AI\Lumen\LumenData`. The folder is remembered (Windows: by the setup; Linux: in
 `~/.config/lumen/install-dir`), so updates keep everything in place. Only if that folder can't be written to does
-Lumen fall back to the OS's app-data folder. **macOS:** a Lumen.app in Applications keeps its data in
-`~/Library/Application Support/Lumen` like any Mac app; one in a folder of your own (or one that already has a
-`LumenData` next to it, as installs before 0.27 do) keeps `LumenData` next to `Lumen.app`.
+Lumen fall back to the OS's app-data folder.
 
 | Path | Contents |
 | :-- | :-- |
@@ -174,7 +163,7 @@ Closing the window ends Lumen and stops the engine. Starting Lumen while it alre
   engine, updates) and, only when you turn it on, web search through official APIs.
 - File tools stay inside the project folder and back a file up before changing it; commands run only after you allow
   them in the window.
-- Updates install only files whose SHA-256 matches the release's `SHA256SUMS.txt`; the llama.cpp engine only when it
+- Updates install only files whose SHA-256 matches the release's checksums; the llama.cpp engine only when it
   matches the SHA-256 GitHub publishes for it, and models are checked against Hugging Face's SHA-256.
 - The local llama.cpp servers answer only to Lumen (a random key per run), so web pages can't use your model.
 - MCP tools run only after you allow them; what they return never unlocks links for the model.
@@ -189,17 +178,15 @@ Releases follow the convention shared by every Akulav app ([docs/RELEASING.md](d
 1. Note changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), then `npm run version:bump` (`patch` | `minor` | `major`; keeps `package.json`, `src-tauri/Cargo.toml` and `Cargo.lock` in sync).
 2. Commit as `vX.Y.Z: …`, tag `vX.Y.Z` and push the commit and the tag (`npm run release` checks everything first, then does both).
 3. The tag runs [`release.yml`](.github/workflows/release.yml): the checks and builds in
-   [`ci.yml`](.github/workflows/ci.yml) run again, then a GitHub release is published with exactly `Lumen-setup.exe`, `lumen-linux-x64` and `Lumen-macos-arm64.dmg`,
-   plus `SHA256SUMS.txt` (which also covers the source archives). The notes come from the changelog.
+   [`ci.yml`](.github/workflows/ci.yml) run again, then a GitHub release is published with `lumen-X.Y.Z-windows-x64-setup.exe`, `lumen-X.Y.Z-linux-x64`
+   and `lumen-X.Y.Z-SHA256SUMS.txt` (which also covers the source archives). The notes come from the changelog.
 
 ### How updates are applied
 
-An update downloads this system's file, checks it against `SHA256SUMS.txt`, then
+An update downloads this system's file, checks it against the release's checksums, then
 
 - **Windows:** runs `Lumen-setup.exe` silently on your install folder; it replaces the program and starts it.
 - **Linux:** swaps the program in place and starts it again.
-- **macOS:** opens the new disk image out of sight, replaces Lumen.app with the one inside (the old one is removed at
-  the next start) and opens it again. If Lumen.app's folder can't be written to, it says so and changes nothing.
 
 The llama.cpp engine is offered the same way. A copy built from source never replaces itself with a download.
 
@@ -225,7 +212,7 @@ The llama.cpp engine is offered the same way. A copy built from source never rep
 ## 🙏 Credits
 
 Inference by [llama.cpp](https://github.com/ggml-org/llama.cpp). The window is drawn with Zed's
-[GPUI](https://www.gpui.rs); icons are [Lucide](https://lucide.dev)-style line icons, Linux and macOS use the bundled
+[GPUI](https://www.gpui.rs); icons are [Lucide](https://lucide.dev)-style line icons, Linux use the bundled
 [Inter](https://rsms.me/inter/) font. Tools from MCP servers follow the [Model Context Protocol](https://modelcontextprotocol.io).
 
 ---

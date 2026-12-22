@@ -1,7 +1,7 @@
 # CLAUDE.md – Lumen
 
-Lumen (made by Akulav) is a desktop app for chatting with local LLMs on **Windows, Linux (x86-64) and macOS (Apple
-Silicon)**. Pure Rust: a GPUI window (`src-tauri/src/gui/`, Zed's GPU-drawn UI, the system's own title bar) on top of
+Lumen (made by Akulav) is a desktop app for chatting with local LLMs on **Windows and Linux (x86-64)** (macOS builds
+stopped with 1.2.0; its code is still there, unpublished and no longer checked by CI). Pure Rust: a GPUI window (`src-tauri/src/gui/`, Zed's GPU-drawn UI, the system's own title bar) on top of
 the backend. Inference runs in a `llama-server` child process (official llama.cpp build: Vulkan / CUDA / ROCm / CPU on
 Windows and Linux, Metal on macOS) that Lumen downloads and manages. Never assume the hardware: detection decides
 (`runtime::detect_hardware`), and tests use made-up device lists. (The folder is still called `src-tauri` so paths in
@@ -16,7 +16,7 @@ The owner wants every change to ship as a release. For **every** change set (fea
      (low on RAM: add `-j 4`; on a full E: drive set `CARGO_TARGET_DIR` to another disk)
    - Linux/macOS-only code can't be built here (the full crate needs a C toolchain for `ring`): type-check `unix.rs` /
      `install.rs` / `macos.rs` with a scratch crate that includes them by `#[path]` (+ stubs for crate fns), `cargo clippy --target x86_64-unknown-linux-gnu` and
-     `--target aarch64-apple-darwin -- -D warnings` (both std targets are installed); CI then builds all three
+     `--target aarch64-apple-darwin -- -D warnings` (both std targets are installed); CI then builds Windows and Linux
    - `scripts\*.ps1` parse and stay ASCII-only; workflow YAML parses if touched; the setup compiles if
      `src-tauri/installer` changed (`ISCC` is in `%LOCALAPPDATA%\Programs\Inno Setup 6`)
    - UI changes: run the debug build and look at it (screenshot the window; `LUMEN_START_PAGE=models|engine|settings[:tab]|about`
@@ -31,7 +31,7 @@ The owner wants every change to ship as a release. For **every** change set (fea
   `lumen.exe` and the setup, copies them to `dist\Lumen\Lumen.exe` and `dist\Lumen-setup.exe`, launches the exe.
   `run.bat build` (no launch) / `quick` (exe only) / `dev` / `clean`.
 - Any system: `cargo build --release --locked` in `src-tauri` → `src-tauri/target/release/lumen(.exe)`, one file (icons,
-  logo and the Inter font are embedded). The release workflow makes the Windows setup and the macOS Lumen.app + dmg;
+  logo and the Inter font are embedded). The release workflow makes the Windows setup;
   the Linux program installs itself. `run.bat dev` = `cargo run`.
 - Linux build deps (GPUI): `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev
   libfreetype6-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev
@@ -45,16 +45,15 @@ The owner wants every change to ship as a release. For **every** change set (fea
 - Flow: bump → commit `vX.Y.Z: …` → `npm run release` (checks versions, notes, clean tree, tag not yet on GitHub, then
   pushes `main`, tags `vX.Y.Z` and pushes the tag; `-NoPush` only checks).
 - `.github/workflows/release.yml` (on a pushed `vX.Y.Z` tag): `ci.yml` again, including the tag-only `build` jobs
-  (windows-latest, ubuntu-22.04, macos-15) → the tag must equal the version and the CHANGELOG section must exist
-  (`.github/scripts/version.sh`, its notes) → exactly the 3 files → `SHA256SUMS.txt` (also the source archives) →
+  (windows-latest, ubuntu-22.04) → the tag must equal the version and the CHANGELOG section must exist
+  (`.github/scripts/version.sh`, its notes) → exactly the 2 programs, renamed → checksums (also the source archives) →
   release. Plain `X.Y.Z` versions only. Tag only the release commit (`npm run release` does it).
-- Exactly one file per system – the same file installs and updates (updater.rs `asset_name`): `Lumen-setup.exe`
-  (Windows, Inno Setup), `Lumen-macos-arm64.dmg` (Lumen.app + Applications shortcut, `hdiutil create`) and
-  `lumen-linux-x64`, plus `SHA256SUMS.txt`. The bare `lumen-macos-arm64` (for the updater of macOS installs ≤ 0.26)
-  was dropped in 1.1.1. No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
+- Exactly one file per system – the same file installs and updates (updater.rs `asset_name`):
+  `lumen-X.Y.Z-windows-x64-setup.exe` (Inno Setup) and `lumen-X.Y.Z-linux-x64`, plus `lumen-X.Y.Z-SHA256SUMS.txt`
+  (and the pre-1.2.0 names while `OLD_NAMES` in release.yml is on). No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
   look for them.
 - `.github/workflows/ci.yml`: every push/PR – `version.sh`, package.json and Cargo.toml agree, `cargo clippy -D warnings` + `cargo
-  test` on Windows / Ubuntu 22.04 / macOS 15, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
+  test` on Windows / Ubuntu 22.04, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
   committed (`--locked`, `npm ci`); a new dependency's lockfile change goes in the same commit.
 - Workflows use only maintained actions: checkout, setup-node, dtolnay/rust-toolchain, Swatinem/rust-cache,
   upload-artifact, download-artifact; the release is created with `gh release create`.
@@ -69,8 +68,8 @@ The owner wants every change to ship as a release. For **every** change set (fea
 - **Linux** (`install.rs`): the downloaded program asks for an install folder (zenity/kdialog; `--install-dir`;
   default `~/.local/share/lumen`, remembered in `~/.config/lumen/install-dir`), copies itself to `<folder>/lumen`, writes
   `lumen.desktop` (app menu + Desktop) and starts that copy; `--here`, `--uninstall [--delete-data]`, `--version`.
-- **macOS** (since 0.27): a normal drag-to-install app. release.yml's macos-15 job builds `Lumen.app`
-  (`src-tauri/installer/Info.plist` with @VERSION@ filled in, icon.icns, ad-hoc `codesign`) and packs it with an
+- **macOS** (0.27 to 1.1.2, no longer published): a normal drag-to-install app. the release job built `Lumen.app`
+  (`src-tauri/installer/Info.plist` with @VERSION@ filled in, icon.icns, ad-hoc `codesign`) and packed it with an
   `/Applications` symlink into `Lumen-macos-arm64.dmg` (`hdiutil create`, then mounted and checked). No self-install,
   no flags, no folder prompt: `install.rs` `mac::first_run` only shows a native dialog (osascript) when Lumen runs from
   the mounted dmg, from App Translocation (quarantined, not moved yet) or as the bare program (`macos::mac_location`),
@@ -83,7 +82,7 @@ The owner wants every change to ship as a release. For **every** change set (fea
   (Migrations from layouts before 0.15 were removed in 0.16.)
 - Linux: `--after-update` (the updater's relaunch) runs in place like `--here`.
 - **Updater** (`updater.rs`): checks 20 s after start + every 6 h (setting `check_updates`) and on demand; also offers
-  newer llama.cpp builds. Install = download → SHA-256 against the release's `SHA256SUMS.txt` → Windows: start the setup
+  newer llama.cpp builds. Install = download → SHA-256 against the release's checksums → Windows: start the setup
   detached with `/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LAUNCH=1 /DIR=<app dir> /LOG=…` and exit;
   Linux: swap the program (`.old` kept until next start); macOS (`macos.rs`): fail early with a readable message if
   Lumen.app's folder isn't writable, `hdiutil attach -nobrowse -readonly` the dmg, `ditto` its Lumen.app to

@@ -3,19 +3,17 @@
 //! Also looks for a newer llama.cpp build (runtime.rs installs it).
 //!
 //! A release has one file per system, and the same file installs and updates
-//! (.github/workflows/release.yml), always checked against the release's SHA256SUMS.txt first -
+//! (.github/workflows/release.yml), always checked against the release's checksums first -
 //! nothing changes when the download or its checksum fails:
 //!
-//! - Windows: `Lumen-setup.exe` (Inno Setup, src-tauri/installer/lumen.iss). It is started on this
+//! - Windows: `lumen-X.Y.Z-windows-x64-setup.exe` (Inno Setup, src-tauri/installer/lumen.iss). It is started on this
 //!   install's folder (/SILENT: a progress window, no questions) and Lumen ends; the setup uninstalls the
 //!   old version (LumenData - models, chats, settings - stays), installs the new one and starts it.
-//! - Linux: `lumen-linux-x64`, the program itself (the same file installs itself on its first start:
+//! - Linux: `lumen-X.Y.Z-linux-x64`, the program itself (the same file installs itself on its first start:
 //!   install.rs). It is downloaded, swapped in (this one becomes `.old`, removed at the next start) and
 //!   started again.
-//! - macOS: `Lumen-macos-arm64.dmg`, the disk image users drag Lumen.app from. It is attached (hidden,
-//!   read-only), its Lumen.app copied next to the running one, which is set aside as `.Lumen.app.old`
-//!   (removed at the next start) and replaced; then the new app is opened. (The bare `lumen-macos-arm64` that
-//!   installs up to 0.26 updated from is no longer published since 1.1.1: those update from the dmg by hand.)
+//!
+//! macOS builds stopped with 1.2.0; the code for them (macos.rs) is still here but nothing is published for it.
 //!
 //! A copy built on this computer (…/target/… or the repository's dist folder) is never replaced.
 
@@ -35,15 +33,23 @@ pub const REPO: &str = "Akulav/lumen";
 /// Background check interval (the first check runs shortly after start-up).
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
-/// The release file for this computer (Windows: the setup, which installs and updates alike).
-pub fn asset_name() -> &'static str {
-    if cfg!(windows) {
-        "Lumen-setup.exe"
+/// Release file names are `<repo>-<version>-<system>`, the same in every Akulav repository. Installed copies look for
+/// them: never change them.
+pub fn asset_name(version: &str) -> String {
+    let system = if cfg!(windows) {
+        "windows-x64-setup.exe"
     } else if cfg!(target_os = "macos") {
-        "Lumen-macos-arm64.dmg"
+        // no longer published: a macOS copy finds no file and is offered nothing
+        "macos-arm64"
     } else {
-        "lumen-linux-x64"
-    }
+        "linux-x64"
+    };
+    format!("lumen-{version}-{system}")
+}
+
+/// The checksum list of a release.
+fn sums_name(version: &str) -> String {
+    format!("lumen-{version}-SHA256SUMS.txt")
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -176,6 +182,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
 /// The release as GitHub's API describes it ("latest release" JSON), with this computer's file.
 fn parse_release(v: &Value) -> Result<AppRelease> {
     let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("GitHub's answer has no version"))?;
+    let version = tag.trim_start_matches('v').to_string();
     let asset = |name: &str| -> String {
         v["assets"]
             .as_array()
@@ -187,10 +194,10 @@ fn parse_release(v: &Value) -> Result<AppRelease> {
             .to_string()
     };
     Ok(AppRelease {
-        version: tag.trim_start_matches('v').to_string(),
         url: v["html_url"].as_str().unwrap_or_default().to_string(),
-        file: asset(asset_name()),
-        sums: asset("SHA256SUMS.txt"),
+        file: asset(&asset_name(&version)),
+        sums: asset(&sums_name(&version)),
+        version,
     })
 }
 
@@ -253,18 +260,19 @@ async fn install_inner(app: &AppHandle, state: &AppState, rel: &AppRelease) -> R
         return Err(anyhow!("this copy of Lumen was built on this computer: update it from the source (git pull, run.bat) instead"));
     }
     if rel.file.is_empty() || rel.sums.is_empty() {
-        return Err(anyhow!("the release {} has no {} with a checksum", rel.version, asset_name()));
+        return Err(anyhow!("the release {} has no {} with a checksum", rel.version, asset_name(&rel.version)));
     }
     // (macOS: before the download, so a folder Lumen can't write to fails at once)
     #[cfg(target_os = "macos")]
     let bundle = crate::macos::check_replaceable(&exe)?;
     let work = state.paths.root.join("updates");
     std::fs::create_dir_all(&work)?;
-    let file = work.join(format!("{}-{}", rel.version, asset_name()));
+    let file = work.join(asset_name(&rel.version));
     // integrity: the checksum list published with the release must match the download (download.rs
     // deletes a file that doesn't, and nothing is installed)
     let sums = state.http.get(&rel.sums).header("User-Agent", LUMEN_UA).send().await?.error_for_status()?.text().await?;
-    let expected = expected_hash(&sums, asset_name()).ok_or_else(|| anyhow!("{} is not listed in SHA256SUMS.txt", asset_name()))?;
+    let name = asset_name(&rel.version);
+    let expected = expected_hash(&sums, &name).ok_or_else(|| anyhow!("{name} is not in the release's checksums"))?;
     let cancel = Arc::new(AtomicBool::new(false));
     crate::download::download(app, "app-update", &format!("Lumen {}", rel.version), &rel.file, &file, Some(&expected), cancel).await?;
     let app_dir = exe.parent().ok_or_else(|| anyhow!("cannot locate Lumen's folder"))?;
@@ -422,8 +430,8 @@ mod tests {
     #[test]
     fn release_json_gives_this_computers_file() {
         let v = serde_json::json!({"tag_name": "v0.9.0", "html_url": "https://github.com/x/y/releases/tag/v0.9.0", "assets": [
-            {"name": "SHA256SUMS.txt", "browser_download_url": "https://dl/sums"},
-            {"name": asset_name(), "browser_download_url": "https://dl/prog"},
+            {"name": sums_name("0.9.0"), "browser_download_url": "https://dl/sums"},
+            {"name": asset_name("0.9.0"), "browser_download_url": "https://dl/prog"},
             {"name": "other", "browser_download_url": "https://dl/other"}]});
         let r = parse_release(&v).unwrap();
         assert_eq!(r.version, "0.9.0");
@@ -448,7 +456,9 @@ mod tests {
     #[test]
     fn windows_updates_with_the_setup_on_this_folder() {
         if cfg!(windows) {
-            assert_eq!(asset_name(), "Lumen-setup.exe");
+            // written out in full: this is what release.yml publishes
+            assert_eq!(asset_name("1.2.0"), "lumen-1.2.0-windows-x64-setup.exe");
+            assert_eq!(sums_name("1.2.0"), "lumen-1.2.0-SHA256SUMS.txt");
         }
         let args = setup_args(Path::new("C:/Users/u/AppData/Local/Lumen"), Path::new("C:/Users/u/AppData/Local/Lumen/LumenData/logs/setup.log"));
         assert!(args.contains(&"/SILENT".to_string()) && args.contains(&"/LAUNCH=1".to_string()) && args.contains(&"/CLOSEAPPLICATIONS".to_string()));

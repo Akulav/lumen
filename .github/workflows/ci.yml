@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-15]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -91,12 +91,6 @@ jobs:
             os: ubuntu-22.04
             bin: lumen
             assets: lumen-linux-x64
-          - name: macos-arm64
-            # (Apple Silicon only; the linker gives an arm64 program the ad-hoc signature macOS needs to run it)
-            os: macos-15
-            bin: lumen
-            # (the disk image is the only macOS file: it installs and it updates)
-            assets: Lumen-macos-arm64.dmg
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -115,39 +109,8 @@ jobs:
         run: |
           mkdir -p dist
           # (Windows has ONE file, the setup below: it installs and it updates. Linux: the program itself, which
-          # installs itself on its first start and is also what an update downloads. macOS: the disk image below)
+          # installs itself on its first start and is also what an update downloads)
           if [ "${{ runner.os }}" == "Linux" ]; then cp "src-tauri/target/release/${{ matrix.bin }}" dist/lumen-linux-x64; fi
-      - name: macOS app and disk image (Lumen.app, ad hoc signed, in Lumen-macos-arm64.dmg with an Applications shortcut)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          v="$(node -p "require('./package.json').version")"
-          stage="$RUNNER_TEMP/dmg"
-          app="$stage/Lumen.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp src-tauri/target/release/lumen "$app/Contents/MacOS/lumen"
-          chmod 755 "$app/Contents/MacOS/lumen"
-          sed "s/@VERSION@/$v/g" src-tauri/installer/Info.plist > "$app/Contents/Info.plist"
-          plutil -lint "$app/Contents/Info.plist"
-          cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
-          # (no paid Apple certificate: an ad-hoc signature, which Apple Silicon needs to run the app at all)
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          ln -s /Applications "$stage/Applications"
-          # (hdiutil now and then fails with "Resource busy" on hosted runners: try again)
-          for try in 1 2 3; do
-            hdiutil create -volname Lumen -srcfolder "$stage" -fs HFS+ -format UDZO -ov dist/Lumen-macos-arm64.dmg && break
-            sleep 10
-          done
-          hdiutil verify dist/Lumen-macos-arm64.dmg
-          # the image must hold the app and the shortcut (what the user drags, and what an update copies out)
-          mnt="$RUNNER_TEMP/mnt"
-          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" dist/Lumen-macos-arm64.dmg
-          test -x "$mnt/Lumen.app/Contents/MacOS/lumen" && test -L "$mnt/Applications"
-          "$mnt/Lumen.app/Contents/MacOS/lumen" --version
-          codesign --verify --deep --strict "$mnt/Lumen.app"
-          hdiutil detach "$mnt"
       - name: Windows setup wizard (Lumen-setup.exe, with its uninstaller)
         if: runner.os == 'Windows'
         shell: pwsh

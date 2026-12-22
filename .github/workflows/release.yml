@@ -1,11 +1,14 @@
 # Release: push a tag vX.Y.Z (the version in the version file) to publish a GitHub Release.
-#  1. ci.yml runs again: the checks, then the builds, which leave the release files as artifacts;
+#  1. ci.yml runs again: the checks, then the builds, which leave WINDOWS and LINUX as artifacts;
 #  2. the tag must equal the version file and CHANGELOG.md must have that version's section, which becomes the notes;
-#  3. SHA256SUMS.txt is made: the SHA-256 of every release file and of GitHub's two source archives;
-#  4. the release is created with the files and SHA256SUMS.txt; GitHub adds "Source code (zip)" and "(tar.gz)" itself.
-# The names in ASSETS are API: installed copies download their file by name and refuse it unless it matches its line
-# in SHA256SUMS.txt. Never rename them. This file is the same in every Akulav desktop-app repository; only NAME and
-# ASSETS change. The convention is in docs/RELEASING.md.
+#  3. the files get their release names, the same pattern in every Akulav repository:
+#       <repo>-X.Y.Z-windows-x64-setup.exe, <repo>-X.Y.Z-linux-x64, <repo>-X.Y.Z-SHA256SUMS.txt
+#     (the checksums also cover GitHub's two source archives);
+#  4. the release is created with them; GitHub adds "Source code (zip)" and "Source code (tar.gz)" itself.
+# The release names are API: installed copies build their file's name from the version and refuse it unless it matches
+# its line in the checksums. OLD_NAMES: "true" also publishes the files under their names from before this pattern,
+# with SHA256SUMS.txt, for installed copies that still look for those.
+# This file is the same in every Akulav desktop-app repository; only the env block changes (docs/RELEASING.md).
 name: Release
 
 on:
@@ -17,7 +20,9 @@ permissions:
 
 env:
   NAME: Lumen
-  ASSETS: Lumen-setup.exe lumen-linux-x64 Lumen-macos-arm64.dmg
+  WINDOWS: Lumen-setup.exe
+  LINUX: lumen-linux-x64
+  OLD_NAMES: "true"
 
 jobs:
   checks:
@@ -39,41 +44,52 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Exactly the release files
+      - name: Exactly the two program files
         run: |
-          want="$(printf '%s\n' $ASSETS | LC_ALL=C sort | xargs)"
+          want="$(printf '%s\n' "$WINDOWS" "$LINUX" | LC_ALL=C sort | xargs)"
           have="$(ls dist | LC_ALL=C sort | xargs)"
           [ "$have" = "$want" ] || { ls -l dist; echo "::error::the builds left \"$have\", expected \"$want\""; exit 1; }
-      - name: SHA256SUMS.txt (the release files and the source archives)
+      - name: Release names and checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           name="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME#v}"
-          mkdir -p src
+          mkdir -p src out
           # the source archives exactly as the release page will serve them (the tag exists, so they do already)
           for ext in tar.gz zip; do
             curl -fsSL --retry 5 --retry-delay 3 -H "Authorization: Bearer $GH_TOKEN" -o "src/$name.$ext" \
               "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.$ext"
           done
-          { (cd dist && sha256sum $ASSETS); (cd src && sha256sum "$name.tar.gz" "$name.zip"); } > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          cp "dist/$WINDOWS" "out/$name-windows-x64-setup.exe"
+          cp "dist/$LINUX" "out/$name-linux-x64"
+          { (cd out && sha256sum "$name-windows-x64-setup.exe" "$name-linux-x64")
+            (cd src && sha256sum "$name.tar.gz" "$name.zip"); } > sums.txt
+          if [ "$OLD_NAMES" = "true" ]; then
+            cp "dist/$WINDOWS" "dist/$LINUX" out/
+            (cd dist && sha256sum "$WINDOWS" "$LINUX") > out/SHA256SUMS.txt
+          fi
+          mv sums.txt "out/$name-SHA256SUMS.txt"
+          cat "out/$name-SHA256SUMS.txt"
       - name: Downloads in the notes
         run: |
+          name="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME#v}"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           {
             echo
             echo "### Downloads"
             echo
-            for f in $ASSETS; do echo "- [$f]($base/$f)"; done
+            echo "- Windows: [$name-windows-x64-setup.exe]($base/$name-windows-x64-setup.exe)"
+            echo "- Linux: [$name-linux-x64]($base/$name-linux-x64)"
             echo "- Source code (zip, tar.gz): below"
             echo
-            echo "[SHA256SUMS.txt]($base/SHA256SUMS.txt) has the SHA-256 of each; check a download with \`sha256sum -c SHA256SUMS.txt --ignore-missing\`."
+            echo "[$name-SHA256SUMS.txt]($base/$name-SHA256SUMS.txt) has the SHA-256 of each; check a download with \`sha256sum -c $name-SHA256SUMS.txt --ignore-missing\`."
+            if [ "$OLD_NAMES" = "true" ]; then
+              echo
+              echo "\`$WINDOWS\`, \`$LINUX\` and \`SHA256SUMS.txt\` are the same files under their old names, so copies installed before this version can update."
+            fi
           } >> notes.md
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          files=(); for f in $ASSETS; do files+=("dist/$f"); done
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$NAME $GITHUB_REF_NAME" --notes-file notes.md \
-            "${files[@]}" SHA256SUMS.txt
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$NAME $GITHUB_REF_NAME" --notes-file notes.md out/*
