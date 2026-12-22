@@ -219,6 +219,15 @@ impl Db {
     }
 
     /// Standalone chats (`None`) or the chats of one project, pinned first, then most recent.
+    /// Every chat, in a project or not (the sidebar's list).
+    pub fn all_chats(&self) -> Result<Vec<Chat>> {
+        let c = self.0.lock();
+        let mut st = c.prepare(&format!("SELECT {CHAT_COLS} FROM chats ORDER BY pinned DESC, updated DESC"))?;
+        let rows = st.query_map([], Self::row_chat)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    #[cfg(test)]
     pub fn chats(&self, project_id: Option<&str>) -> Result<Vec<Chat>> {
         let c = self.0.lock();
         // `project_id IS ?1` matches NULL for standalone chats and the id otherwise
@@ -439,6 +448,7 @@ mod tests {
         assert_eq!(db.chat_project(&moved).unwrap().unwrap().id, p.id);
         assert_eq!(db.chats(Some(&p.id)).unwrap().len(), 1);
         assert!(db.chats(None).unwrap().is_empty());
+        assert_eq!(db.all_chats().unwrap().len(), 1, "a chat in a project stays in the sidebar");
         db.set_chat_project(&c.id, None).unwrap();
         assert_eq!(db.chats(None).unwrap().len(), 1);
         drop(db);

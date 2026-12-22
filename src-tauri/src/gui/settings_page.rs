@@ -110,6 +110,10 @@ impl McpEdit {
     }
 }
 
+pub fn project_editor(cx: &mut Context<Lumen>) -> Editor {
+    Editor::area(cx, "Instructions for this project (how to build it, conventions…)")
+}
+
 impl Lumen {
     pub fn reload_settings_fields(&mut self, cx: &mut Context<Self>) {
         let s = self.settings.clone();
@@ -135,7 +139,7 @@ impl Lumen {
             .clone()
             .into_iter()
             .map(|p| {
-                let mut e = Editor::area(cx, "Instructions for this project (how to build it, conventions…)");
+                let mut e = project_editor(cx);
                 e.set(p.instructions);
                 (p.id, e)
             })
@@ -499,6 +503,33 @@ impl Lumen {
                         .child(note("Higher quality takes longer: Fast is a few seconds on a modern GPU, Ultra about four times Standard."))
                         .into_any_element(),
                     widgets::card(t)
+                        .child(widgets::section_title(t, "folder", "Saving", "Every image stays in its chat; copies go here"))
+                        .child(switch!("img-project", image_to_project, "Save in the chat's folder", "When the chat works in a folder (the Folder button under the message box)"))
+                        .child(field!(
+                            "Folder for other chats",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w(px(0.)).px(px(12.)).py(px(9.)).rounded(px(9.)).bg(t.surface2).text_size(px(12.5)).text_color(t.text2).child(if s.image_dir.is_empty() { "None: only in the chat".to_string() } else { s.image_dir.clone() }))
+                                .child(widgets::button("img-dir", "Choose…", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                                    me.run(cx, commands::pick_folder(), |me, dir, cx| {
+                                        if let Some(dir) = dir {
+                                            me.settings.image_dir = dir;
+                                            me.save_settings(cx);
+                                        }
+                                    });
+                                })))
+                                .when(!s.image_dir.is_empty(), |d| {
+                                    d.child(widgets::icon_button("img-dir-x", "x", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Save no copies".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
+                                        me.settings.image_dir.clear();
+                                        me.save_settings(cx);
+                                    })))
+                                })
+                        ))
+                        .child(note("Or say it in the chat: \"draw a fox and save it in D:\\Art\", \"put it on my desktop\"."))
+                        .into_any_element(),
+                    widgets::card(t)
                         .child(widgets::section_title(t, "shield", "How it works", "Nothing to install or set up"))
                         .child(note("The first picture downloads the image engine (stable-diffusion.cpp, ~30 MB) and the model (~7 GB). If the chat model and the image model don't fit in VRAM together, the chat model steps aside while the picture is made and loads again with your next message."))
                         .child(note("Adult content between adults is allowed. Sexual or nude content involving minors is always refused."))
@@ -644,17 +675,16 @@ impl Lumen {
                         .items_center()
                         .gap(px(10.))
                         .child(div().flex_1().min_w(px(0.)).child(widgets::section_title(t, "folder", "Projects", "Folders the model can work in")))
-                        .child(widgets::icon_button("add-project", "plus", "Add", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| me.pick_project(cx)))),
+                        .child(widgets::icon_button("add-project", "plus", "New project", Kind::Secondary, true, t).on_click(cx.listener(|me, _, window, cx| me.show_new_project(false, window, cx)))),
                 );
                 if self.projects.is_empty() {
-                    card = card.child(note("No projects yet. Add a folder here, drop one on the window, or use the folder button in the sidebar."));
+                    card = card.child(note("No projects yet. Make one here or in the sidebar, or drop a folder on the window."));
                 }
                 for (i, p) in self.projects.clone().into_iter().enumerate() {
                     let stats = commands::get_project(self.s(), p.id.clone()).unwrap_or_default();
                     let indexing = stats["indexing"].as_bool().unwrap_or(false);
                     let line = format!(
-                        "{} · {} files, {} chunks{}",
-                        p.folder,
+                        "{} files, {} chunks{}",
                         stats["stats"]["files"].as_i64().unwrap_or(0),
                         stats["stats"]["chunks"].as_i64().unwrap_or(0),
                         if indexing { " · indexing…" } else { "" }
@@ -675,7 +705,7 @@ impl Lumen {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(11.5)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(line)))
+                                    .child(div().flex_1().min_w(px(0.)).flex().flex_col().child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(12.)).text_color(t.text2).child(p.folder.clone())).child(div().text_size(px(11.5)).text_color(t.text3).overflow_hidden().whitespace_nowrap().text_ellipsis().child(line)))
                                     .child(widgets::icon_button(("proj-open", i), "folder", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Open the folder".into()], t.dark)).on_click(move |_, _, _| {
                                         let _ = commands::open_path(folder.clone());
                                     }))
@@ -752,7 +782,7 @@ impl Lumen {
         // (images: the model list on the left, LoRAs and quality stacked beside it, how it works below)
         let spans: &[(u16, u16)] = match tab {
             "chat" | "system" | "tools" => &[(1, 1), (1, 1)],
-            "images" => &[(1, 2), (1, 1), (1, 1)],
+            "images" => &[(1, 3), (1, 1), (1, 1), (1, 1)],
             _ => &[],
         };
         let stack = spans.is_empty() || widgets::page_width(window, 1100.) - 56. < widgets::GRID_MIN;

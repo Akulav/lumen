@@ -141,6 +141,12 @@ pub struct Settings {
     pub image_model: String,
     pub image_quality: u8,
     pub image_loras: Option<Vec<String>>,
+    /// Save generated images into the chat's folder (its project), when it has one.
+    pub image_to_project: bool,
+    /// Where other chats save them ("" = only in the chat).
+    pub image_dir: String,
+    /// Where "New project" makes folders ("" = `Lumen Projects` in Documents).
+    pub projects_dir: String,
     /// Local OpenAI-compatible server (api.rs) for other programs: off by default.
     pub api_enabled: bool,
     pub api_port: u16,
@@ -253,6 +259,9 @@ impl Default for Settings {
             image_model: "janku-v777".into(),
             image_quality: 2,
             image_loras: None,
+            image_to_project: true,
+            image_dir: String::new(),
+            projects_dir: String::new(),
             api_enabled: false,
             api_port: 1235,
             api_key: String::new(),

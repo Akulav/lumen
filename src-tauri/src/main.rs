@@ -13,6 +13,7 @@ mod db;
 mod download;
 mod extract;
 mod imagegen;
+mod imagesave;
 mod gui;
 mod host;
 mod llm;

@@ -7,6 +7,24 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-23
+
+### Added
+
+- **Projects in the sidebar**: a Projects list above the chats shows each project and the folder it is in. **+** (or *New project…*) makes one: give it a name, see exactly where it is saved, change the place, or use an existing folder. New projects go to `Lumen Projects` in Documents unless you pick another place (Lumen remembers it).
+- **Folder button under the message box**: give any chat a folder, switch it to another project, open the folder or stop working in it. The chat's header shows the folder's path.
+- **Generated images are saved where you want them**: in the chat's folder when it has one, otherwise in the folder chosen in Settings → Images → Saving. You can also say it in the chat ("save it in D:\Art", "put it on my desktop"); the model can only use a folder you named. Files are named after the prompt and never overwrite anything.
+- *Save to a folder…* under every generated image, and a line that says where it was saved.
+
+### Changed
+
+- Settings → Projects shows each project's folder on its own line. The folder button beside the chat search is gone: the Projects list replaces it.
+
+### Fixed
+
+- Chats that work in a folder were missing from the sidebar: they disappeared from the list as soon as they got a project. All chats are listed now.
+- Settings → Projects showed no instructions box for projects made before the last start.
+
 ## [1.2.0] - 2026-12-22
 
 ### Changed

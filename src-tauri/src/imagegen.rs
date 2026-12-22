@@ -522,11 +522,17 @@ pub struct Request {
     pub orientation: String,
     /// -1: a new seed per picture; otherwise the first picture's seed (the next ones count up)
     pub seed: i64,
+    /// the folder that gets a copy of every picture (imagesave.rs); None: only the chat keeps them
+    pub save_dir: Option<std::path::PathBuf>,
 }
 
 /// One finished picture (its PNG is in `data/attachments`).
 pub struct Image {
     pub file: String,
+    /// a file name made from the prompt, for copies
+    pub name: String,
+    /// where the copy went
+    pub saved: Option<String>,
     pub width: u32,
     pub height: u32,
     pub seed: i64,
@@ -682,11 +688,24 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
                 match paint(&job, &mut child, p, &req.negative, seed, (i, n), &images, cancel).await {
                     Ok((png, elapsed, prompt, negative)) => {
                         let file = format!("{}.png", crate::state::new_id());
-                        if let Err(e) = std::fs::write(state.paths.attachments.join(&file), png) {
+                        if let Err(e) = std::fs::write(state.paths.attachments.join(&file), &png) {
                             failed = Some(e.into());
                             break;
                         }
-                        images.push(Image { file, width: fw, height: fh, seed, prompt, negative, elapsed_ms: elapsed });
+                        let name = crate::imagesave::stem(p);
+                        let saved = match req.save_dir.as_ref().map(|d| crate::imagesave::save(d, &name, &png)) {
+                            Some(Ok(path)) => Some(path.to_string_lossy().into_owned()),
+                            Some(Err(e)) => {
+                                // the picture itself is fine and in the chat
+                                let note = format!("could not save a copy: {e}");
+                                if !notes.contains(&note) {
+                                    notes.push(note);
+                                }
+                                None
+                            }
+                            None => None,
+                        };
+                        images.push(Image { file, name, saved, width: fw, height: fh, seed, prompt, negative, elapsed_ms: elapsed });
                         progress(app, chat_id, call_id, &stage_label(i, n, "Done"), Some(batch_frac(i, n, 1.0)), &images);
                     }
                     Err(e) => {

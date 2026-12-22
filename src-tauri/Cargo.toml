@@ -1,7 +1,7 @@
 [package]
 name = "lumen"
 # keep in sync with package.json (scripts/bump-version.ps1 does it for you)
-version = "1.2.0"
+version = "1.3.0"
 description = "Lumen - hassle-free local AI"
 authors = ["Akulav"]
 edition = "2021"
@@ -16,6 +16,8 @@ gpui = "0.2.2"
 # native open/save/folder dialogs; opening links and files with the system's handler
 rfd = "0.15"
 open = "5"
+# Documents / Pictures / Desktop / Downloads (new projects, "save it on my desktop")
+dirs = "5"
 # the window's HWND (taskbar flash, icons)
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }

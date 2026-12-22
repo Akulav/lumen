@@ -108,7 +108,8 @@ Running a newer download later updates the installed copy in its folder. Uninsta
 ### First chat
 1. **Start Lumen.** It downloads the llama.cpp engine (about 100 MB) on its own.
 2. **Pick a model** in **Models**. On a 16 GB card the recommended **Qwen3.8 27B UD-IQ4_XS** (13.3 GB) fits in VRAM.
-3. **Chat**, or link a folder as a **Project** to talk about your own files.
+3. **Chat**, or make a **Project** (**+** in the sidebar) to work with the files in a folder. The **Folder** button under
+   the message box gives any chat a folder; generated images are saved there too.
 
 > [!TIP]
 > Web search works without a key (DuckDuckGo instant answers + Wikipedia). For full web results add a free

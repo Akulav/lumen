@@ -330,6 +330,51 @@ pub fn open_folder(app: AppHandle, state: S, folder: String) -> R<Value> {
     Ok(json!({"project": p, "created": true}))
 }
 
+/// Where "New project" makes its folder unless the user picks another place.
+pub fn projects_dir(state: S) -> String {
+    let saved = state.settings.read().projects_dir.trim().to_string();
+    if !saved.is_empty() {
+        return saved;
+    }
+    // (not in LumenData: uninstalling can delete that)
+    let docs = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(|| state.paths.root.clone());
+    docs.join("Lumen Projects").to_string_lossy().into_owned()
+}
+
+/// Checks a new project's name: it becomes a folder name.
+fn folder_name(name: &str) -> R<&str> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Give the project a name.".into());
+    }
+    let device = n.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) || (device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit()));
+    if n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || n.chars().any(char::is_control) || n.ends_with('.') || reserved {
+        return Err("That name can't be a folder name: leave out / \\ : * ? \" < > | and a dot at the end.".into());
+    }
+    Ok(n)
+}
+
+/// "New project": makes the folder `parent/name` and a project for it.
+pub fn new_project(app: AppHandle, state: S, parent: String, name: String) -> R<Value> {
+    let name = folder_name(&name)?;
+    let dir = std::path::Path::new(&parent).join(name);
+    if dir.exists() {
+        return Err(format!("{} already exists. Pick another name, or use the existing folder.", dir.display()));
+    }
+    std::fs::create_dir_all(&dir).map_err(|x| format!("{}: {x}", dir.display()))?;
+    open_folder(app, state, dir.to_string_lossy().into_owned())
+}
+
+/// Copies generated images (their file in data/attachments and a name) to `dir`.
+pub fn save_images(state: S, images: Vec<(String, String)>, dir: String) -> R<()> {
+    for (file, name) in images {
+        let png = std::fs::read(state.paths.attachments.join(&file)).map_err(e)?;
+        crate::imagesave::save(std::path::Path::new(&dir), &name, &png).map_err(e)?;
+    }
+    Ok(())
+}
+
 /// The composer's attach button: files to send with the next message (paths; None if cancelled).
 pub async fn pick_files() -> Option<Vec<String>> {
     rfd::AsyncFileDialog::new()
@@ -365,3 +410,15 @@ pub fn open_path(path: String) -> R<()> {
     open::that_detached(path).map_err(e)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::folder_name;
+
+    #[test]
+    fn project_names_are_folder_names() {
+        assert_eq!(folder_name(" My game 2.0 ").unwrap(), "My game 2.0");
+        for bad in ["", "  ", "a/b", "a\\b", "..", "c:", "what?", "NUL", "com1.x", "end."] {
+            assert!(folder_name(bad).is_err(), "{bad}");
+        }
+    }
+}

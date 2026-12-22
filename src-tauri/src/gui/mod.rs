@@ -7,6 +7,7 @@ mod chat_view;
 pub mod fit;
 pub mod markdown;
 mod models_page;
+mod projects;
 mod settings_page;
 pub mod single_instance;
 pub mod speech;

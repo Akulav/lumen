@@ -201,6 +201,7 @@ pub fn definitions(project: bool, web: bool) -> Vec<Value> {
             "prompts": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": crate::imagegen::MAX_BATCH, "description": "One prompt per picture, written for the image model (see 'Images'). Don't repeat the quality tags Lumen adds itself."},
             "negative_prompt": {"type": "string", "description": "Optional: things to keep out of these images (Lumen adds the usual quality negatives itself)"},
             "orientation": {"type": "string", "enum": ["square", "portrait", "landscape", "tall", "wide"], "description": "portrait for one standing person, landscape for scenes; square when unsure"},
+            "save_to": {"type": "string", "description": "Optional: the folder to save the images in, only when the user names one: a full path, a folder inside the project, or Desktop, Pictures, Documents or Downloads. Omit otherwise (they go to the chat's folder or the one from Settings)."},
             "seed": {"type": "integer", "description": "Optional: reuse a seed from an earlier image to vary it slightly; omit for new images"}
         }, "required": ["prompts"]}),
     ));
@@ -240,13 +241,17 @@ fn image_output(g: &crate::imagegen::Generated) -> ToolOutput {
         }
         s
     };
+    let saved: Vec<&str> = g.images.iter().filter_map(|i| i.saved.as_deref()).collect();
+    if !saved.is_empty() {
+        content.push_str(&format!("\nSaved as: {}", saved.join(", ")));
+    }
     for n in &g.notes {
         content.push_str(&format!("\nNote: {n}."));
     }
     let images: Vec<Value> = g
         .images
         .iter()
-        .map(|im| json!({"file": im.file, "width": im.width, "height": im.height, "seed": im.seed, "prompt": im.prompt, "negative": im.negative, "elapsed_ms": im.elapsed_ms}))
+        .map(|im| json!({"file": im.file, "name": im.name, "saved": im.saved, "width": im.width, "height": im.height, "seed": im.seed, "prompt": im.prompt, "negative": im.negative, "elapsed_ms": im.elapsed_ms}))
         .collect();
     ToolOutput {
         content,
@@ -514,7 +519,17 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
             if prompts.is_empty() {
                 return Err(anyhow!("`prompts` is empty: give one prompt per picture"));
             }
+            let save_dir = {
+                let user_texts: Vec<String> = state.db.messages(ctx.chat_id)?.into_iter().filter(|m| m.role == "user").map(|m| m.content).collect();
+                let (to_project, default_dir) = {
+                    let s = state.settings.read();
+                    (s.image_to_project, s.image_dir.clone())
+                };
+                let c = crate::imagesave::Context { project: ctx.project.map(|p| Path::new(&p.folder)), to_project, default_dir: &default_dir, user_texts: &user_texts };
+                crate::imagesave::folder(a["save_to"].as_str().unwrap_or(""), &c)?
+            };
             let req = crate::imagegen::Request {
+                save_dir,
                 prompts,
                 negative: a["negative_prompt"].as_str().unwrap_or("").to_string(),
                 orientation: a["orientation"].as_str().unwrap_or("square").to_string(),

@@ -137,11 +137,12 @@ src-tauri/src/
   host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
   gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs (Models + Engine pages),
                 settings_page.rs (tabs: TABS; engine cards on the Engine page; + About; cards laid out with `widgets::card_grid`), markdown.rs (+ LaTeX→Unicode), widgets.rs (Editor with caret, buttons,
-                icons), theme.rs (AutoNode tokens), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
+                icons), theme.rs (AutoNode tokens), projects.rs (sidebar projects, New project dialog, composer folder menu), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server
   imagegen.rs   image generation: SDXL catalog + LoRAs, stable-diffusion.cpp sd-server (downloaded per OS/backend),
                 prompt safety check, VRAM handoff with the chat model, job progress (`image_progress` chat events)
+  imagesave.rs  where copies of generated images go (`save_to` / the chat's folder / settings.image_dir), file names
   state.rs      AppState, Settings (serde-default JSON in LumenData/data/settings.json), Paths, logs
   db.rs         SQLite schema + queries (projects, chats, messages, chunks, files, stats)
   server.rs     spawns llama-server (chat) and the CPU embedding server; health/props; --fit; prompt-cache cap
@@ -201,6 +202,8 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   `sdxl-checkpoint`, file IDs from `/sdcpp/v1/model-files` and capabilities) and is stopped after it. `must_unload`
   decides whether the chat model leaves the GPU first; `chat::send` reloads the last model when none is loaded.
   `check_prompt` (sexual content + minors = refused) must stay; the catalog is uncensored by the owner's choice.
+  Copies (`imagesave.rs`): outside the project only a folder the user named in the chat (or the settings' one) is
+  allowed, new files only; a copy that fails is a note, not an error.
   The GUI keeps the PNGs in `data/attachments` and draws `meta.display.kind == "image"` tool messages full width.
 - Local API (`api.rs`): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers.
 - Tool file access goes through `tools::resolve` (keeps paths inside the project folder) and `backup()` before writing.

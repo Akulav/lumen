@@ -97,6 +97,7 @@ impl Lumen {
         let project = o.chat.project_id.as_ref().and_then(|p| self.projects.iter().find(|x| &x.id == p)).cloned();
         let chat_id = o.chat.id.clone();
         let pinned = o.chat.pinned;
+        let wide = window.viewport_size().width > px(1250.);
         let title: AnyElement = match &self.renaming {
             Some(r) => r.field("rename", t, window).w(px(360.)).into_any_element(),
             None => div()
@@ -227,7 +228,13 @@ impl Lumen {
                         .on_click(move |_, _, _| {
                             let _ = commands::open_path(folder.clone());
                         })
-                        .child(widgets::chip(t, format!("📁 {}", p.name), t.accent)),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(widgets::chip(t, format!("📁 {}", p.name), t.accent).flex_none())
+                        // (the title needs the room more; the tooltip has the whole path)
+                        .when(wide, |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.text3).whitespace_nowrap().child(super::projects::short_path(&p.folder, 32)))),
                 )
                 .child(
                     div()
@@ -239,14 +246,7 @@ impl Lumen {
                         .tooltip(widgets::tip(vec!["Stop working in this folder".into(), "The chat keeps its messages".into()], t.dark))
                         .child(icon("x", 12., t.text3))
                         .on_click(cx.listener(|me, _, _, cx| {
-                            let Some(id) = me.open.as_ref().map(|o| o.chat.id.clone()) else { return };
-                            match commands::set_chat_project(State(&me.st), id.clone(), None) {
-                                Ok(()) => {
-                                    me.refresh_lists();
-                                    me.open_chat(&id, cx);
-                                }
-                                Err(e) => me.toast(e, true),
-                            }
+                            me.set_folder(None, cx);
                         })),
                 )
             }))
@@ -984,6 +984,7 @@ impl Lumen {
                                     });
                                 })),
                         )
+                        .child(self.render_folder_button(cx))
                         .child(widgets::toggle_pill("t-think", "brain", "Think", self.think, t).tooltip(widgets::tip(vec!["Think before answering".into(), "Slower, better on hard questions".into()], t.dark)).on_click(cx.listener(|me, _, _, cx| {
                             me.think = !me.think;
                             cx.notify();
@@ -1118,12 +1119,7 @@ impl Lumen {
                     .items_center()
                     .gap(px(2.))
                     .child(small_action("img-copy", &m.id, "copy", "Copy the prompt", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                    .child(small_action("img-folder", &m.id, "folder", "Show in its folder", t).on_click({
-                        let dir = self.st.paths.attachments.to_string_lossy().into_owned();
-                        move |_, _, _| {
-                            let _ = commands::open_path(dir.clone());
-                        }
-                    }))
+                    .children(self.image_folder_actions(&m.id, std::slice::from_ref(images.first().unwrap_or(&d)), cx))
                     .child(
                         div()
                             .id(SharedString::from(format!("img-info-{}", m.id)))
@@ -1140,8 +1136,32 @@ impl Lumen {
                             })),
                     ),
             )
+            .children(images.iter().find_map(saved_dir).map(|dir| div().text_size(px(12.)).text_color(t.text3).child(format!("Saved in {}", dir.display()))))
+            .children(notes_lines(&d, t))
             .when(open, |d| d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).text_size(px(12.5)).text_color(t.text2).child(prompt)))
             .into_any_element()
+    }
+
+    /// "Show the folder" (where the copies are, else the chat's own) and "Save to a folder…".
+    fn image_folder_actions(&self, id: &str, images: &[Value], cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 2] {
+        let t = self.theme;
+        let dir = images.iter().find_map(saved_dir).filter(|d| d.is_dir()).unwrap_or_else(|| self.st.paths.attachments.clone()).to_string_lossy().into_owned();
+        let files: Vec<(String, String)> = images.iter().filter_map(|i| Some((i["file"].as_str()?.to_string(), i["name"].as_str().unwrap_or("image").to_string()))).collect();
+        [
+            small_action("img-folder", id, "folder", "Show in its folder", t).on_click(move |_, _, _| {
+                let _ = commands::open_path(dir.clone());
+            }),
+            small_action("img-save", id, "download", "Save to a folder…", t).on_click(cx.listener(move |me, _, _, cx| {
+                let files = files.clone();
+                me.run(cx, commands::pick_folder(), move |me, dir, _| {
+                    let Some(dir) = dir else { return };
+                    match commands::save_images(State(&me.st), files, dir.clone()) {
+                        Ok(()) => me.toast(format!("Saved in {dir}"), false),
+                        Err(e) => me.toast(e, true),
+                    }
+                });
+            })),
+        ]
     }
 
     /// Several pictures from one call: a wrapping row of tiles (each opens full size), shared actions,
@@ -1155,7 +1175,6 @@ impl Lumen {
         let info = format!("{} · {n} images · {}×{}{}", d["model"].as_str().unwrap_or("image"), w as u32, h as u32, if secs > 0. { format!(" · {secs:.0}s") } else { String::new() });
         let prompts: Vec<String> = images.iter().map(|i| i["prompt"].as_str().unwrap_or("").to_string()).collect();
         let all = prompts.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("\n\n");
-        let notes: Vec<String> = d["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
         let open = self.show_reasoning.contains(&m.id);
         let key = m.id.clone();
         // tiles 200 px high, keeping the pictures' shape
@@ -1191,12 +1210,7 @@ impl Lumen {
                     .items_center()
                     .gap(px(2.))
                     .child(small_action("img-copy", &m.id, "copy", "Copy the prompts", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))))
-                    .child(small_action("img-folder", &m.id, "folder", "Show in their folder", t).on_click({
-                        let dir = dir.to_string_lossy().into_owned();
-                        move |_, _, _| {
-                            let _ = commands::open_path(dir.clone());
-                        }
-                    }))
+                    .children(self.image_folder_actions(&m.id, images, cx))
                     .child(
                         div()
                             .id(SharedString::from(format!("img-info-{}", m.id)))
@@ -1213,14 +1227,28 @@ impl Lumen {
                             })),
                     ),
             )
-            .children(notes.into_iter().map(|n| div().text_size(px(12.)).text_color(t.text3).child({
-                let mut c = n.chars();
-                c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
-            })))
+            .children(images.iter().find_map(saved_dir).map(|dir| div().text_size(px(12.)).text_color(t.text3).child(format!("Saved in {}", dir.display()))))
+            .children(notes_lines(d, t))
             .when(open, |d| {
                 d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).flex().flex_col().gap(px(6.)).text_size(px(12.5)).text_color(t.text2).children(prompts.into_iter().enumerate().map(|(i, p)| div().child(format!("{}. {p}", i + 1)))))
             })
     }
+}
+
+/// The folder a generated picture's copy was saved in.
+fn saved_dir(image: &Value) -> Option<std::path::PathBuf> {
+    std::path::Path::new(image["saved"].as_str()?).parent().map(|p| p.to_path_buf())
+}
+
+/// What went wrong or was left out, under the pictures.
+fn notes_lines(display: &Value, t: Theme) -> Vec<gpui::Div> {
+    let notes = display["notes"].as_array().into_iter().flatten().filter_map(|x| x.as_str());
+    notes
+        .map(|n| {
+            let mut c = n.chars();
+            div().text_size(px(12.)).text_color(t.text3).child(c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default())
+        })
+        .collect()
 }
 
 fn short(name: &str) -> String {

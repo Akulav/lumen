@@ -82,7 +82,7 @@ Which tools a chat offers depends on its project folder and the Web toggle.
 | `web_search` | Web search through the provider in Settings: DuckDuckGo or Wikipedia (no key), Brave, Tavily (keys) or your SearXNG |
 | `fetch_url` | Read a page as text. With Web off it opens only links that already appear in the conversation |
 | `calculate`, `current_datetime` | Exact arithmetic (a small expression parser, no code execution) and the date |
-| `generate_image` | Image generation with stable-diffusion.cpp; frees the GPU if the chat model and the image model don't fit together |
+| `generate_image` | Image generation with stable-diffusion.cpp; copies go to the chat's folder, the folder from Settings, or `save_to` (only a folder the user named); frees the GPU if the chat model and the image model don't fit together |
 
 **Deep research** (a chat mode) runs plan → search → read → reflect for up to three rounds and writes a report with
 citations.

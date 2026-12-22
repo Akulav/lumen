@@ -101,6 +101,9 @@ pub struct Lumen {
     pub show_reasoning: HashSet<String>,
     pub md_cache: HashMap<String, Arc<Vec<Block>>>,
     pub assistant_menu: bool,
+    /// the composer's folder menu, and the "New project" dialog (projects.rs)
+    pub folder_menu: bool,
+    pub new_project: Option<super::projects::NewProject>,
     pub speaking: Option<String>,
 
     // engine & models
@@ -192,6 +195,8 @@ impl Lumen {
             show_reasoning: HashSet::new(),
             md_cache: HashMap::new(),
             assistant_menu: false,
+            folder_menu: false,
+            new_project: None,
             speaking: None,
             info: st.info.read().clone(),
             metrics: Value::Null,
@@ -233,8 +238,8 @@ impl Lumen {
             _ => Page::Chat,
         };
         window.focus(&me.composer.focus);
-        me.reload_settings_fields(cx);
         me.refresh_lists();
+        me.reload_settings_fields(cx); // (needs the projects)
         // open the most recent chat, or start fresh
         if let Some(first) = me.chats.first().map(|c| c.id.clone()) {
             let page = me.page;
@@ -301,7 +306,7 @@ impl Lumen {
 
     pub fn refresh_lists(&mut self) {
         let st = self.st.clone();
-        self.chats = st.db.chats(None).unwrap_or_default();
+        self.chats = st.db.all_chats().unwrap_or_default();
         self.chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
         self.projects = st.db.projects().unwrap_or_default();
     }
@@ -334,6 +339,7 @@ impl Lumen {
         self.renaming = None;
         self.editing = None;
         self.assistant_menu = false;
+        self.folder_menu = false;
         self.page = Page::Chat;
         self.stick_bottom = true;
         self.chat_scroll.scroll_to_bottom();
@@ -619,6 +625,9 @@ impl Lumen {
         if let Some((_, e)) = self.editing.as_mut() {
             v.push(e);
         }
+        if let Some(p) = self.new_project.as_mut() {
+            v.push(&mut p.name);
+        }
         v.extend(self.fields.values_mut());
         for a in self.assistant_edits.iter_mut() {
             v.push(&mut a.name);
@@ -645,16 +654,20 @@ impl Lumen {
         let k = &ev.keystroke;
         let cmd = k.modifiers.control || k.modifiers.platform;
         // global shortcuts
-        if cmd && k.key == "n" {
+        if cmd && k.key == "n" && self.new_project.is_none() {
             self.new_chat(None, window, cx);
             return;
         }
-        if cmd && k.key == "," {
+        if cmd && k.key == "," && self.new_project.is_none() {
             self.page = Page::Settings;
             cx.notify();
             return;
         }
         if k.key == "escape" {
+            if self.new_project.take().is_some() || std::mem::take(&mut self.folder_menu) {
+                cx.notify();
+                return;
+            }
             if self.confirm_delete.take().is_some() || self.assistant_menu || self.renaming.is_some() || self.editing.is_some() {
                 self.assistant_menu = false;
                 self.renaming = None;
@@ -674,7 +687,11 @@ impl Lumen {
         let mut copy = None;
         let mut result = None;
         let mut which = "";
-        if let Some(r) = self.renaming.as_mut().filter(|e| e.focus.is_focused(window)) {
+        if let Some(p) = self.new_project.as_mut() {
+            // (the dialog is modal: nothing behind it gets keys)
+            result = Some(p.name.key(k, paste.clone(), &mut copy));
+            which = "project";
+        } else if let Some(r) = self.renaming.as_mut().filter(|e| e.focus.is_focused(window)) {
             result = Some(r.key(k, paste.clone(), &mut copy));
             which = "rename";
         } else if let Some((_, e)) = self.editing.as_mut().filter(|(_, e)| e.focus.is_focused(window)) {
@@ -719,10 +736,11 @@ impl Lumen {
         match (which, result) {
             ("composer", Some(Edit::Submit)) => self.send(window, cx),
             ("rename", Some(Edit::Submit)) => self.finish_rename(cx),
+            ("project", Some(Edit::Submit)) => self.create_new_project(cx),
             ("edit", Some(Edit::Submit)) => self.finish_edit(cx),
             ("search", Some(Edit::Changed)) => self.update_search(),
             ("hf", Some(Edit::Submit)) => self.search_hf(cx),
-            (_, Some(Edit::Changed)) if !which.is_empty() && which != "composer" && which != "rename" && which != "edit" && which != "hf" => self.settings_dirty = true,
+            (_, Some(Edit::Changed)) if !which.is_empty() && which != "composer" && which != "project" && which != "rename" && which != "edit" && which != "hf" => self.settings_dirty = true,
             _ => {}
         }
         if result.is_some_and(|r| r != Edit::Ignored) {
@@ -796,7 +814,7 @@ impl Lumen {
 
         let open_id = self.open.as_ref().map(|o| o.chat.id.clone());
         let busy_ids: HashSet<String> = self.st.generations.lock().keys().cloned().collect();
-        let projects: HashMap<String, String> = self.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let projects: HashMap<String, (String, String)> = self.projects.iter().map(|p| (p.id.clone(), (p.name.clone(), p.folder.clone()))).collect();
         let shown: Vec<Chat> = self.chats.iter().filter(|c| self.search_hits.as_ref().is_none_or(|h| h.contains(&c.id))).cloned().collect();
 
         let mut list = div().flex().flex_col().gap(px(1.));
@@ -845,7 +863,7 @@ impl Lumen {
                             .text_color(if on { t.text } else { t.text2 })
                             .child(c.title.clone()),
                     )
-                    .when_some(project, |d, p| d.tooltip(widgets::tip(vec![format!("Project: {p}")], t.dark)))
+                    .when_some(project, |d, (name, folder)| d.tooltip(widgets::tip(vec![format!("Project: {name}"), folder], t.dark)))
                     .on_click(cx.listener(move |me, _, window, cx| {
                         me.open_chat(&id, cx);
                         window.focus(&me.composer.focus);
@@ -901,16 +919,9 @@ impl Lumen {
                     .pt(px(12.))
                     .pb(px(4.))
                     .flex()
-                    .gap(px(6.))
-                    .child(div().flex_1().min_w(px(0.)).child(self.search.field("search", t, window).h(px(32.))))
-                    .child(
-                        widgets::icon_button("open-folder", "folder", "", Kind::Secondary, true, t)
-                            .h(px(32.))
-                            .tooltip(widgets::tip(vec!["Open a folder as a project".into(), "The model can read, search and edit its files".into()], t.dark))
-                            .on_click(cx.listener(|me, _, _, cx| me.pick_project(cx))),
-                    ),
+                    .child(div().flex_1().min_w(px(0.)).child(self.search.field("search", t, window).h(px(32.)))),
             )
-            .child(div().id("chat-list").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(8.)).child(list))
+            .child(div().id("chat-list").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(8.)).pb(px(8.)).child(self.render_projects(cx)).child(list))
             .child(
                 div()
                     .id("engine-foot")
@@ -956,59 +967,14 @@ impl Lumen {
         }
     }
 
-    pub fn pick_project(&mut self, cx: &mut Context<Self>) {
-        let app = self.app.clone();
-        self.run(cx, async move { commands::pick_folder().await }, move |me, folder, cx| {
-            let Some(folder) = folder else { return };
-            match commands::open_folder(app.clone(), State(&me.st), folder) {
-                Ok(v) => {
-                    let pid = v["project"]["id"].as_str().map(str::to_string);
-                    match commands::create_chat(State(&me.st), pid, None) {
-                        Ok(c) => {
-                            me.refresh_lists();
-                            if let Some(id) = c["id"].as_str() {
-                                let id = id.to_string();
-                                me.open_chat(&id, cx);
-                            }
-                        }
-                        Err(e) => me.toast(e, true),
-                    }
-                    let name = v["project"]["name"].as_str().unwrap_or("the folder").to_string();
-                    me.toast(if v["created"] == true { format!("{name}: indexing its files for the model") } else { format!("Working in {name}") }, false);
-                }
-                Err(e) => me.toast(e, true),
-            }
-        });
-    }
-
     fn on_drop(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         for p in paths {
             if p.is_dir() {
                 match commands::open_folder(self.app.clone(), State(&self.st), p.to_string_lossy().into_owned()) {
                     Ok(v) => {
-                        let pid = v["project"]["id"].as_str().map(str::to_string);
-                        let name = v["project"]["name"].as_str().unwrap_or("the folder").to_string();
                         // the open chat (if it hasn't started elsewhere) works in that folder; else a new chat does
-                        let reuse = self.open.as_ref().filter(|o| !o.busy && (o.messages.is_empty() || o.chat.project_id.is_none())).map(|o| o.chat.id.clone());
-                        match reuse {
-                            Some(cid) => match commands::set_chat_project(State(&self.st), cid.clone(), pid) {
-                                Ok(()) => {
-                                    self.refresh_lists();
-                                    self.open_chat(&cid, cx);
-                                }
-                                Err(e) => self.toast(e, true),
-                            },
-                            None => {
-                                if let Ok(c) = commands::create_chat(State(&self.st), pid, None) {
-                                    self.refresh_lists();
-                                    if let Some(id) = c["id"].as_str() {
-                                        let id = id.to_string();
-                                        self.open_chat(&id, cx);
-                                    }
-                                }
-                            }
-                        }
-                        self.toast(format!("Working in {name}"), false);
+                        let reuse = self.open.as_ref().is_some_and(|o| !o.busy && (o.messages.is_empty() || o.chat.project_id.is_none()));
+                        self.project_opened(&v, reuse, cx);
                     }
                     Err(e) => self.toast(e, true),
                 }
@@ -1076,8 +1042,9 @@ impl Render for Lumen {
             .on_drop(cx.listener(|me, paths: &gpui::ExternalPaths, _, cx| me.on_drop(paths.paths().to_vec(), cx)))
             .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.border_2().border_color(t.brand_a))
             .on_mouse_down(MouseButton::Left, cx.listener(|me, _, _, cx| {
-                if me.assistant_menu {
+                if me.assistant_menu || me.folder_menu {
                     me.assistant_menu = false;
+                    me.folder_menu = false;
                     cx.notify();
                 }
             }))
@@ -1090,6 +1057,7 @@ impl Render for Lumen {
             .child(sidebar)
             .child(div().flex_1().min_w(px(0.)).h_full().child(page))
             .child(self.render_toasts())
+            .children(self.new_project.as_ref().map(|p| self.render_new_project(p, window, cx)))
             .when_some(self.confirm_delete.clone(), |d, (kind, id)| d.child(self.render_delete_dialog(kind, id, cx)))
     }
 }
