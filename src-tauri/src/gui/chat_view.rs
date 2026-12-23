@@ -2,11 +2,12 @@
 //! tool steps, research and compression events, the live reply), the tool-confirmation bar and the composer.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, InteractiveText, SharedString, StyledText, Window};
 use serde_json::Value;
 
-use super::app::{Live, Lumen, Page};
+use super::app::{ease_out, Live, Lumen, Page};
 use super::fit;
 use super::markdown::{Block, Inline, Span};
 use super::theme::{Theme, MONO};
@@ -16,6 +17,13 @@ use crate::db::Message;
 use crate::host::State;
 
 const READ_WIDTH: f32 = 860.;
+
+/// One step of the work between a question and its answer.
+enum Step<'a> {
+    Think { id: &'a str, text: &'a str, secs: Option<u64> },
+    Tool(&'a Message),
+    Compress(&'a Message),
+}
 
 impl Lumen {
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -73,10 +81,35 @@ impl Lumen {
             .child(header)
             // (a flex column, so the thread gets this area's real height: a 100% height inside a plain flex
             // item resolved to "auto", the thread grew to its whole content and its end hid under the composer)
-            .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().child(body))
-            .when_some(self.notice.clone().filter(|_| self.live.is_some()), |d, n| {
-                d.child(div().flex().justify_center().child(widgets::chip(t, n, t.warn).mb(px(6.))))
-            })
+            .child(div().relative().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col().child(body).when(self.away_from_end(), |d| {
+                d.child(
+                    div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center().child(
+                        div()
+                            .id("to-end")
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(16.))
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.line2)
+                            .shadow_md()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(t.text2)
+                            .hover(move |s| s.bg(t.surface2))
+                            .child("Jump to the latest  ↓")
+                            .on_click(cx.listener(|me, _, _, cx| {
+                                me.stick_bottom = true;
+                                me.follow = 2;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            }))
             .when_some(self.confirm.clone(), |d, c| d.child(self.render_confirm(c, cx)))
             .child(self.render_composer(window, cx))
     }
@@ -97,7 +130,7 @@ impl Lumen {
         let project = o.chat.project_id.as_ref().and_then(|p| self.projects.iter().find(|x| &x.id == p)).cloned();
         let chat_id = o.chat.id.clone();
         let pinned = o.chat.pinned;
-        let wide = window.viewport_size().width > px(1250.);
+        let wide = window.viewport_size().width > px(1450.);
         let title: AnyElement = match &self.renaming {
             Some(r) => r.field("rename", t, window).w(px(360.)).into_any_element(),
             None => div()
@@ -447,38 +480,148 @@ impl Lumen {
         col
     }
 
+    /// Scrolled up by more than a little.
+    fn away_from_end(&self) -> bool {
+        let gap = f32::from(self.chat_scroll.max_offset().height) + f32::from(self.chat_scroll.offset().y);
+        !self.stick_bottom && gap > 160. && self.open.is_some()
+    }
+
+    /// Follows a growing reply by gliding to its end (jumping there with every line made the text hard to read).
+    fn follow_end(&mut self, window: &mut Window) {
+        let dt = self.follow_at.elapsed().as_secs_f32().min(0.05);
+        self.follow_at = Instant::now();
+        if !self.stick_bottom {
+            return;
+        }
+        let max = f32::from(self.chat_scroll.max_offset().height);
+        let at = -f32::from(self.chat_scroll.offset().y);
+        let gap = max - at;
+        if gap > f32::from(self.chat_scroll.bounds().size.height) * 1.5 {
+            self.chat_scroll.scroll_to_bottom(); // (too far to glide: another chat, a long message)
+        } else if gap > 0.5 {
+            let step = (gap * (1.0 - (-dt * 12.0).exp())).max(0.6).min(gap);
+            self.chat_scroll.set_offset(gpui::point(px(0.), px(-(at + step))));
+            self.follow = 2;
+        }
+        if self.follow > 0 {
+            self.follow -= 1;
+            window.request_animation_frame();
+        }
+    }
+
+    /// A message that just arrived fades in and rises a little.
+    fn appear(&self, id: &str, el: AnyElement, window: &Window) -> AnyElement {
+        let p = self.fresh.get(id).map(|at| ease_out(at.elapsed().as_secs_f32() / 0.25)).unwrap_or(1.0);
+        if p >= 1.0 {
+            return el;
+        }
+        window.request_animation_frame();
+        div().w_full().relative().top(px((1.0 - p) * 10.)).opacity(p).child(el).into_any_element()
+    }
+
     fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(o) = &self.open else { return div().id("thread") };
-        let messages: Vec<Message> = o.messages.clone();
-        let busy = o.busy;
+        self.follow_end(window);
+        // (taken out for the time of drawing, not copied: tool results can be megabytes, and this runs every frame)
+        let Some(messages) = self.open.as_mut().map(|o| std::mem::take(&mut o.messages)) else { return div().id("thread") };
+        let busy = self.open.as_ref().is_some_and(|o| o.busy);
+        let items = self.thread_items(&messages, busy, window, cx);
+        if let Some(o) = self.open.as_mut() {
+            o.messages = messages;
+        }
+        let scroll = self.chat_scroll.clone();
+        let col_w = reading_width(window);
+        div()
+            .id("thread")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.chat_scroll)
+            .on_scroll_wheel(cx.listener(move |me, ev: &gpui::ScrollWheelEvent, _, cx| {
+                // following the reply until you scroll up; back at the bottom, it follows again
+                let up = f32::from(ev.delta.pixel_delta(px(20.)).y) > 0.0;
+                me.stick_bottom = !up && -scroll.offset().y >= scroll.max_offset().height - px(60.);
+                cx.notify();
+            }))
+            // an exact width, not w_full + max_w: with max_w Taffy measured the text against the wider thread first
+            // and kept that shorter height, so the end of long chats could not be scrolled into view
+            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w(px(col_w)).flex_none().flex().flex_col().gap(px(18.)).children(items)))
+    }
+
+    /// The conversation as elements. Everything between a question and its answer (thinking, tool steps) is one
+    /// quiet line that opens on a click; before, each step added its own block and the page raced along.
+    fn thread_items(&mut self, messages: &[Message], busy: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let last_user = messages.iter().rposition(|m| m.role == "user");
         let last_assistant = messages.iter().rposition(|m| m.role == "assistant");
+        let last_event = messages.iter().rposition(|m| m.role == "event");
+        let live = self.live.clone();
         let mut items: Vec<AnyElement> = Vec::new();
-        let mut i = 0;
-        while i < messages.len() {
-            let m = &messages[i];
-            match m.role.as_str() {
-                "user" => items.push(self.render_user(m, Some(i) == last_user && !busy, window, cx).into_any_element()),
-                "assistant" => items.push(self.render_assistant(m, Some(i) == last_assistant && !busy, cx).into_any_element()),
-                // a generated image stands on its own, full size
-                "tool" if is_image_msg(m) => items.push(self.render_image(m, cx).into_any_element()),
-                "tool" => {
-                    // consecutive tool steps form one group
-                    let start = i;
-                    while i + 1 < messages.len() && messages[i + 1].role == "tool" && !is_image_msg(&messages[i + 1]) {
-                        i += 1;
-                    }
-                    items.push(self.render_tools(&messages[start..=i], cx).into_any_element());
+        let mut steps: Vec<Step> = Vec::new();
+        let mut turn = "start".to_string();
+        let mut n = 0;
+        macro_rules! flush {
+            ($live:expr) => {
+                let running: Option<&Live> = $live;
+                if !steps.is_empty() || running.is_some() {
+                    n += 1;
+                    items.push(self.render_activity(&format!("{turn}-{n}"), &std::mem::take(&mut steps), running, cx));
                 }
-                "event" => items.push(self.render_event(m).into_any_element()),
+            };
+        }
+        for (i, m) in messages.iter().enumerate() {
+            match m.role.as_str() {
+                "user" => {
+                    flush!(None);
+                    turn = m.id.clone();
+                    n = 0;
+                    let el = self.render_user(m, Some(i) == last_user && !busy, window, cx).into_any_element();
+                    items.push(self.appear(&m.id, el, window));
+                }
+                "assistant" => {
+                    if !m.reasoning.trim().is_empty() {
+                        steps.push(Step::Think { id: &m.id, text: &m.reasoning, secs: m.meta["think_s"].as_u64() });
+                    }
+                    let last = Some(i) == last_assistant && !busy;
+                    let calls = m.meta["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+                    if !m.content.trim().is_empty() || (last && !calls) {
+                        flush!(None);
+                        items.push(self.render_assistant(m, last, calls, cx).into_any_element());
+                    }
+                }
+                // a generated image stands on its own, full size
+                "tool" if is_image_msg(m) => {
+                    flush!(None);
+                    let el = self.render_image(m, cx).into_any_element();
+                    items.push(self.appear(&m.id, el, window));
+                }
+                "tool" => steps.push(Step::Tool(m)),
+                "event" if m.meta["kind"] == "compress" && !steps.is_empty() => steps.push(Step::Compress(m)),
+                "event" => {
+                    flush!(None);
+                    let retry = Some(i) == last_event && last_user.is_some_and(|u| u < i) && i + 1 == messages.len() && !busy;
+                    let el = self.render_event(m, retry, cx).into_any_element();
+                    items.push(self.appear(&m.id, el, window));
+                }
                 _ => {}
             }
-            i += 1;
         }
-        if let Some(l) = self.live.clone() {
-            items.push(self.render_live(&l).into_any_element());
-        } else if busy {
-            items.push(self.render_live(&Live::default()).into_any_element());
+        let l = live.unwrap_or_default();
+        if busy {
+            let painting = l.tool.as_ref().is_some_and(|t| t["name"] == "generate_image");
+            if !l.content.trim().is_empty() || painting {
+                if !l.reasoning.trim().is_empty() {
+                    steps.push(Step::Think { id: "live", text: &l.reasoning, secs: None });
+                }
+                flush!(None);
+                items.push(self.render_live(&l).into_any_element());
+                if l.tool.is_some() && !painting {
+                    flush!(Some(&l));
+                }
+            } else {
+                flush!(Some(&l));
+            }
+        } else {
+            flush!(None);
         }
         // messages sent while it works, until the model takes them
         let queued = self.open.as_ref().map(|o| o.queued.clone()).unwrap_or_default();
@@ -496,23 +639,7 @@ impl Lumen {
                     .into_any_element(),
             );
         }
-        let scroll = self.chat_scroll.clone();
-        let col_w = reading_width(window);
-        div()
-            .id("thread")
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.chat_scroll)
-            .on_scroll_wheel(cx.listener(move |me, _, _, _| {
-                // following the reply until you scroll up; back at the bottom, it follows again
-                let max = scroll.max_offset().height;
-                me.stick_bottom = -scroll.offset().y >= max - px(40.);
-            }))
-            // an exact width, not w_full + max_w: with max_w Taffy measured the text against the wider thread first
-            // and kept that shorter height, so the end of long chats could not be scrolled into view
-            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w(px(col_w)).flex_none().flex().flex_col().gap(px(18.)).children(items)))
+        items
     }
 
     fn render_user(&mut self, m: &Message, last: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -598,7 +725,7 @@ impl Lumen {
             )
     }
 
-    fn render_assistant(&mut self, m: &Message, last: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_assistant(&mut self, m: &Message, last: bool, working: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let blocks = self.blocks_for(&m.id, &m.content);
         let meta = m.meta.clone();
@@ -626,8 +753,11 @@ impl Lumen {
             .gap(px(8.))
             .group("asst")
             .when(m.compressed, |d| d.opacity(0.55))
-            .when(!m.reasoning.trim().is_empty(), |d| d.child(self.render_reasoning(&m.id, &m.reasoning, meta["think_s"].as_u64(), cx)))
             .child(render_blocks(&blocks, t, &m.id))
+            .when(m.content.trim().is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.text3).child("Stopped before an answer.")))
+            .when(meta["finish"] == "length" && !m.content.trim().is_empty(), |d| {
+                d.child(div().w_full().text_size(px(12.5)).text_color(t.warn).child("Cut off here: the context window is full. Write \"continue\" to go on."))
+            })
             .when(!sources.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().gap(px(6.)).children(sources.into_iter().enumerate().map(|(i, (title, url))| {
                     div()
@@ -640,11 +770,13 @@ impl Lumen {
                         .child(widgets::chip(t, format!("{}. {}", i + 1, title.chars().take(48).collect::<String>()), t.accent))
                 })))
             })
-            .child(
+            // (text said between two steps has no buttons; an earlier answer shows them under the mouse)
+            .when(!working, |d| d.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(2.))
+                    .when(!last && !speaking, |d| d.invisible().group_hover("asst", |s| s.visible()))
                     .child(small_action("copy-a", &m.id, "copy", "Copy", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))))
                     .child(small_action("speak", &m.id, if speaking { "stop" } else { "speaker" }, if speaking { "Stop reading" } else { "Read aloud" }, t).on_click(cx.listener({
                         let id = id.clone();
@@ -664,122 +796,200 @@ impl Lumen {
                     })))
                     .when(last, |d| {
                         d.child(small_action("regen", &id, "refresh", "Regenerate", t).on_click(cx.listener(|me, _, _, cx| {
-                            if let Some(o) = &me.open {
-                                commands::regenerate(me.app.clone(), o.chat.id.clone(), me.think, me.web);
-                            }
+                            me.regenerate();
                             cx.notify();
                         })))
                     })
                     .when(!stats.is_empty(), |d| d.child(div().ml(px(8.)).text_size(px(11.5)).text_color(t.text3).child(stats.join(" · ")))),
-            )
+            ))
     }
 
-    fn render_reasoning(&mut self, id: &str, text: &str, secs: Option<u64>, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let open = self.show_reasoning.contains(id);
-        let key = id.to_string();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .id(SharedString::from(format!("think-{id}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .text_color(t.glow)
-                    .cursor_pointer()
-                    .child(icon("brain", 14., t.glow))
-                    .child(match secs {
-                        Some(s) => format!("Thought for {s}s"),
-                        None => "Reasoning".to_string(),
-                    })
-                    .child(div().text_color(t.text3).child(if open { "▾" } else { "▸" }))
-                    .on_click(cx.listener(move |me, _, _, cx| {
-                        if !me.show_reasoning.remove(&key) {
-                            me.show_reasoning.insert(key.clone());
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when(open, |d| d.child(div().w_full().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text2).child(text.trim().to_string())))
+    fn toggle(&mut self, key: &str) {
+        if !self.show_reasoning.remove(key) {
+            self.show_reasoning.insert(key.to_string());
+        }
     }
 
-    fn render_tools(&mut self, steps: &[Message], cx: &mut Context<Self>) -> impl IntoElement {
+    /// The work between a question and its answer: one line ("Thought for 40s · read 3 files"), or while it runs
+    /// what it is doing now. A click shows the steps; a click on a step shows what it was about.
+    fn render_activity(&mut self, key: &str, steps: &[Step], live: Option<&Live>, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let gid = steps[0].id.clone();
-        let open = self.show_reasoning.contains(&gid);
-        let key = gid.clone();
-        let names: Vec<String> = steps.iter().map(|m| tool_label(&m.meta["name"], &m.meta["arguments"])).collect();
-        let failed = steps.iter().filter(|m| m.meta["ok"] == false).count();
-        div()
+        let open = self.show_reasoning.contains(key);
+        let failed = steps.iter().filter(|s| matches!(s, Step::Tool(m) if m.meta["ok"] == false)).count();
+        let secs = self.step_at.elapsed().as_secs();
+        let title = match live {
+            Some(l) => {
+                let what = match (&l.tool, &self.notice) {
+                    (Some(tool), _) => match tool["progress"].as_str() {
+                        Some(p) => format!("{} ({p})", doing(&tool["name"], &tool["arguments"])),
+                        None => doing(&tool["name"], &tool["arguments"]),
+                    },
+                    (None, Some(n)) => n.clone(),
+                    _ if !l.reasoning.is_empty() => "Thinking".to_string(),
+                    _ => "Working".to_string(),
+                };
+                if secs >= 3 { format!("{what} · {}", took(secs)) } else { what }
+            }
+            None => summary(steps),
+        };
+        let (pulse, k) = (self.pulse(), key.to_string());
+        let head_icon = if live.is_some_and(|l| l.tool.is_some()) || !steps.iter().any(|s| matches!(s, Step::Think { .. })) && live.is_none() { "terminal" } else { "brain" };
+        let hover = t.surface2;
+        let head = div()
+            .id(SharedString::from(format!("act-{key}")))
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
-            .rounded(px(12.))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.line)
-            .child(
+            .items_center()
+            .gap(px(8.))
+            .h(px(30.))
+            .px(px(8.))
+            .ml(px(-8.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .text_size(px(13.))
+            .text_color(if live.is_some() { t.text2 } else { t.text3 })
+            .child(div().flex_none().when(live.is_some(), |d| d.opacity(pulse)).child(icon(head_icon, 15., if live.is_some() { t.glow } else { t.text3 })))
+            .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(live.is_some(), |d| d.opacity(0.55 + pulse * 0.45)).child(title))
+            .when(live.is_some() && !steps.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(format!("{} step{} so far", steps.len(), if steps.len() == 1 { "" } else { "s" }))))
+            .when_some(live.filter(|l| l.tps > 0.0), |d, l| d.child(div().flex_none().text_size(px(11.5)).text_color(t.text3).child(format!("{:.0} tok/s", l.tps))))
+            .when(failed > 0, |d| d.child(widgets::chip(t, format!("{failed} failed"), t.warn)))
+            .child(div().flex_none().text_color(t.text3).child(if open { "▾" } else { "▸" }))
+            .on_click(cx.listener(move |me, _, _, cx| {
+                me.toggle(&k);
+                cx.notify();
+            }));
+        let mut col = div().w_full().flex().flex_col().gap(px(4.)).child(div().flex().child(head));
+        if open {
+            let single = steps.len() == 1 && live.is_none();
+            let mut body = div().w_full().flex().flex_col().gap(px(2.)).pl(px(12.)).border_l_2().border_color(t.line2);
+            for s in steps {
+                body = body.child(self.render_step(s, single, cx));
+            }
+            // the thinking as it happens, in a window of its own that doesn't push the page around
+            if let Some(l) = live.filter(|l| !l.reasoning.trim().is_empty()) {
+                let from = l.reasoning.ceil_char_boundary(l.reasoning.len().saturating_sub(900));
+                body = body.child(div().w_full().h(px(132.)).overflow_hidden().flex().flex_col().justify_end().child(div().w_full().flex_none().text_size(px(12.5)).line_height(px(19.)).text_color(t.text3).child(l.reasoning[from..].trim().to_string())));
+            }
+            col = col.child(body);
+        }
+        col.into_any_element()
+    }
+
+    fn render_step(&mut self, step: &Step, single: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let (id, ic, label, bad) = match step {
+            Step::Think { id, secs, .. } => (id.to_string(), "brain", secs.map(|s| format!("Thought for {}", took(s))).unwrap_or_else(|| "Thinking".into()), false),
+            Step::Tool(m) => (m.id.clone(), "terminal", tool_label(&m.meta["name"], &m.meta["arguments"]), m.meta["ok"] == false),
+            Step::Compress(m) => (m.id.clone(), "compress", compress_text(&m.meta), m.meta["state"] == "error"),
+        };
+        let key = format!("s-{id}");
+        let open = single || self.show_reasoning.contains(&key);
+        let hover = t.surface2;
+        let mut col = div().w_full().flex().flex_col().gap(px(4.));
+        if !single || !matches!(step, Step::Think { .. }) {
+            let k = key.clone();
+            col = col.child(
                 div()
-                    .id(SharedString::from(format!("tools-{gid}")))
+                    .id(SharedString::from(key))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(7.))
+                    .py(px(3.))
+                    .px(px(6.))
+                    .rounded(px(6.))
                     .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
                     .text_size(px(12.5))
                     .text_color(t.text2)
-                    .child(icon("terminal", 14., t.accent))
-                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(if steps.len() == 1 { names[0].clone() } else { format!("{} steps: {}", steps.len(), names.join(", ")) }))
-                    .when(failed > 0, |d| d.child(widgets::chip(t, format!("{failed} failed"), t.bad)))
-                    .child(div().text_color(t.text3).child(if open { "▾" } else { "▸" }))
+                    .child(icon(ic, 13., if bad { t.bad } else { t.text3 }))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                    .when(bad, |d| d.child(widgets::chip(t, "failed", t.bad)))
                     .on_click(cx.listener(move |me, _, _, cx| {
-                        if !me.show_reasoning.remove(&key) {
-                            me.show_reasoning.insert(key.clone());
-                        }
+                        me.toggle(&k);
                         cx.notify();
                     })),
-            )
-            .when(open, |d| {
-                d.children(steps.iter().map(|m| {
-                    // a file change shows its diff and can be undone; other tools show their result
-                    let d = &m.meta["display"];
-                    let diff = (d["kind"] == "diff").then(|| d["diff"].as_str().unwrap_or("").to_string());
-                    let shown = diff.unwrap_or_else(|| m.content.clone()).chars().take(4000).collect::<String>();
-                    let undo = d["backup"].as_str().map(str::to_string);
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(tool_label(&m.meta["name"], &m.meta["arguments"])))
-                        .child(div().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.)).text_color(t.text2).child(shown))
-                        .when_some(undo, |d, b| {
-                            d.child(div().child(widgets::button(SharedString::from(format!("undo-{}", m.id)), "Undo this change", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(move |me, _, _, cx| {
-                                match commands::undo_change(State(&me.st), b.clone()) {
-                                    Ok(msg) => me.toast(msg, false),
-                                    Err(e) => me.toast(e, true),
-                                }
-                                cx.notify();
-                            }))))
-                        })
-                }))
-            })
+            );
+        }
+        if !open {
+            return col.into_any_element();
+        }
+        match step {
+            Step::Think { text, .. } => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(text.trim().to_string())),
+            Step::Compress(m) => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(m.meta["summary"].as_str().or(m.meta["error"].as_str()).unwrap_or("").to_string())),
+            Step::Tool(m) => {
+                // a file change shows its diff and can be undone; other tools show their result
+                let d = &m.meta["display"];
+                let diff = (d["kind"] == "diff").then(|| d["diff"].as_str().unwrap_or("").to_string());
+                let shown = diff.unwrap_or_else(|| m.content.clone()).chars().take(4000).collect::<String>();
+                col.child(div().w_full().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.)).text_color(t.text2).child(shown)).when_some(d["backup"].as_str().map(str::to_string), |d, b| {
+                    d.child(div().child(widgets::button(SharedString::from(format!("undo-{}", m.id)), "Undo this change", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(move |me, _, _, cx| {
+                        match commands::undo_change(State(&me.st), b.clone()) {
+                            Ok(msg) => me.toast(msg, false),
+                            Err(e) => me.toast(e, true),
+                        }
+                        cx.notify();
+                    }))))
+                })
+            }
+        }
+        .into_any_element()
     }
 
-    fn render_event(&self, m: &Message) -> impl IntoElement {
+    /// Compression, research, and errors (`retry`: the turn that failed is the last thing in the chat).
+    /// Answer the last message again. The old attempt leaves the screen at once, like it leaves the chat.
+    fn regenerate(&mut self) {
+        let Some(o) = &mut self.open else { return };
+        if self.st.generations.lock().contains_key(&o.chat.id) {
+            return;
+        }
+        if let Some(i) = o.messages.iter().rposition(|m| m.role == "user") {
+            o.messages.truncate(i);
+        }
+        commands::regenerate(self.app.clone(), o.chat.id.clone(), self.think, self.web);
+    }
+
+    fn render_event(&self, m: &Message, retry: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let meta = &m.meta;
         let state = meta["state"].as_str().unwrap_or("");
-        let pct = (meta["progress"].as_f64().unwrap_or(0.0) * 100.0).round();
+        let frac = meta["progress"].as_f64().unwrap_or(0.0) as f32;
+        let pct = (frac * 100.0).round();
+        if meta["kind"] == "error" {
+            let full = meta["error"].as_str().unwrap_or("").to_string();
+            let brief = crate::server::brief(&full);
+            let more = brief.len() < full.trim().len();
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(14.))
+                .rounded(px(12.))
+                .bg(gpui::Rgba { a: 0.07, ..t.bad })
+                .border_1()
+                .border_color(gpui::Rgba { a: 0.35, ..t.bad })
+                .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(icon("warn", 16., t.bad)).child("The reply stopped with an error"))
+                .child(div().w_full().text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(brief))
+                .when(retry || more, |d| {
+                    d.child(div().flex().gap(px(8.)).when(retry, |d| d.child(widgets::icon_button(SharedString::from(format!("retry-{}", m.id)), "refresh", "Try again", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                        me.regenerate();
+                        cx.notify();
+                    }))))
+                    .when(more, |d| d.child(widgets::icon_button(SharedString::from(format!("err-copy-{}", m.id)), "copy", "Copy details", Kind::Ghost, true, t).on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()))))))
+                });
+        }
+        if meta["kind"] == "compress" {
+            let line = || div().flex_1().h(px(1.)).bg(t.line2);
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().w_full().flex().items_center().gap(px(10.)).child(line()).child(icon("compress", 13., t.text3)).child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(compress_text(meta))).child(line()))
+                .when(state == "running" && frac > 0.0, |d| d.child(widgets::bar(t, frac, t.accent).h(px(3.))))
+                .when_some(meta["error"].as_str(), |d, e| d.child(div().w_full().text_size(px(12.)).text_color(t.bad).child(e.to_string())));
+        }
         let (ic, title, note) = match meta["kind"].as_str() {
-            Some("compress") => (
-                "compress",
-                if state == "done" { "Compressed older messages".to_string() } else { format!("Compressing… {pct}%") },
-                if state == "done" { format!("{} messages: {} → {} tokens", meta["count"], meta["before"], meta["after"]) } else { String::new() },
-            ),
             Some("research") => (
                 "telescope",
                 if state == "done" { "Research done".to_string() } else if state == "cancelled" || state == "error" { "Research stopped".to_string() } else { format!("Researching… {pct}%") },
@@ -789,6 +999,7 @@ impl Lumen {
         };
         let steps: Vec<String> = meta["steps"].as_array().map(|a| a.iter().rev().take(6).rev().filter_map(|s| s.as_str().or(s["text"].as_str()).map(str::to_string)).collect()).unwrap_or_default();
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -798,15 +1009,18 @@ impl Lumen {
             .border_1()
             .border_color(t.line)
             .child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(icon(ic, 15., t.accent)).child(title))
-            .when(!note.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.text2).child(note)))
-            .children(steps.into_iter().map(|s| div().text_size(px(12.)).text_color(t.text3).child(format!("· {s}"))))
-            .when_some(meta["error"].as_str(), |d, e| d.child(div().text_size(px(12.)).text_color(t.bad).child(e.to_string())))
+            .when(!note.is_empty(), |d| d.child(div().w_full().text_size(px(12.5)).text_color(t.text2).child(note)))
+            .children(steps.into_iter().map(|s| div().w_full().text_size(px(12.)).text_color(t.text3).child(format!("· {s}"))))
+            .when_some(meta["error"].as_str(), |d, e| d.child(div().w_full().text_size(px(12.)).text_color(t.bad).child(e.to_string())))
     }
 
     fn render_live(&mut self, l: &Live) -> impl IntoElement {
         let t = self.theme;
-        let blocks = Arc::new(super::markdown::parse(&l.content));
-        let waiting = l.content.is_empty() && l.reasoning.is_empty() && l.tool.is_none();
+        if self.live_md.0 != l.content.len() {
+            self.live_md = (l.content.len(), Arc::new(super::markdown::parse(&l.content)));
+        }
+        let blocks = self.live_md.1.clone();
+        let pulse = self.pulse();
         div()
             .w_full()
             .flex()
@@ -837,7 +1051,7 @@ impl Lumen {
                         .child(match frac {
                             Some(f) => widgets::bar(t, f as f32, t.accent).into_any_element(),
                             // (downloading / loading: an indeterminate pulse)
-                            None => widgets::bar(t, 0.04, t.glow).into_any_element(),
+                            None => div().w_full().opacity(pulse).child(widgets::bar(t, 0.06, t.glow)).into_any_element(),
                         })
                         .child(div().text_size(px(12.5)).text_color(t.text2).child(label))
                         .when(!prompt.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child(prompt.chars().take(300).collect::<String>())))
@@ -849,37 +1063,8 @@ impl Lumen {
                         }),
                 )
             })
-            .when_some(l.tool.clone().filter(|t| t["name"] != "generate_image"), |d, tool| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .p(px(10.))
-                        .rounded(px(12.))
-                        .bg(t.surface)
-                        .border_1()
-                        .border_color(t.line)
-                        .text_size(px(12.5))
-                        .child(icon("terminal", 14., t.glow))
-                        .child(format!("Running {}", tool_label(&tool["name"], &tool["arguments"])))
-                        .when_some(tool["progress"].as_str(), |d, p| d.child(widgets::chip(t, p.to_string(), t.text3))),
-                )
-            })
-            .when(!l.reasoning.is_empty() && l.content.is_empty(), |d| {
-                let tail: String = l.reasoning.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.glow).child(icon("brain", 14., t.glow)).child("Thinking…"))
-                        .child(div().w_full().pl(px(12.)).border_l_2().border_color(t.glow).text_size(px(13.)).text_color(t.text3).child(tail)),
-                )
-            })
             .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live")))
-            .when(waiting, |d| d.child(div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.text3).child(widgets::dot(t.glow, 8.)).child(self.notice.clone().unwrap_or_else(|| "Working…".to_string()))))
-            .when(l.tps > 0.0, |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("{:.1} tok/s · {} tokens", l.tps, l.tokens))))
+            .when(l.tps > 0.0 && l.tool.is_none(), |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("{:.1} tok/s · {} tokens", l.tps, l.tokens))))
     }
 
     fn render_confirm(&self, c: super::app::Confirm, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1280,6 +1465,77 @@ fn tool_label(name: &Value, args: &Value) -> String {
     }
 }
 
+/// "42s", "3m 05s".
+fn took(s: u64) -> String {
+    if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) }
+}
+
+fn compress_text(meta: &Value) -> String {
+    let k = |v: &Value| widgets::fmt_k(v.as_u64().unwrap_or(0));
+    match meta["state"].as_str().unwrap_or("") {
+        "done" => format!("Compressed {} messages · {} → {} tokens", meta["count"], k(&meta["before"]), k(&meta["after"])),
+        "running" => format!("Making room: summarising earlier messages… {:.0}%", meta["progress"].as_f64().unwrap_or(0.0) * 100.0),
+        "cancelled" => "Compressing was stopped".into(),
+        _ => "Compressing didn't work".into(),
+    }
+}
+
+/// What a running tool does, in words.
+fn doing(name: &Value, args: &Value) -> String {
+    let label = tool_label(name, args);
+    let detail = label.split_once(": ").map(|(_, d)| d.to_string()).unwrap_or_default();
+    let verb = match name.as_str().unwrap_or("") {
+        "read_file" => "Reading",
+        "grep" | "search_project" => "Searching for",
+        "web_search" => "Searching the web for",
+        "fetch_url" => "Opening",
+        "write_file" => "Writing",
+        "edit_file" => "Editing",
+        "run_command" => "Running",
+        "find_symbol" => "Looking up",
+        _ => return format!("Using {label}"),
+    };
+    if detail.is_empty() { verb.split(' ').next().unwrap_or(verb).to_string() } else { format!("{verb} {detail}") }
+}
+
+/// "Thought for 1m 20s · read 3 files · searched 2 times" for the steps of a finished stretch of work.
+fn summary(steps: &[Step]) -> String {
+    let secs: u64 = steps.iter().filter_map(|s| if let Step::Think { secs, .. } = s { *secs } else { None }).sum();
+    let mut parts = Vec::new();
+    if steps.iter().any(|s| matches!(s, Step::Think { .. })) {
+        parts.push(if secs > 0 { format!("Thought for {}", took(secs)) } else { "Thought about it".to_string() });
+    }
+    let (mut read, mut searched, mut changed, mut ran, mut pages, mut other) = (0, 0, 0, 0, 0, 0);
+    for s in steps {
+        if let Step::Tool(m) = s {
+            match m.meta["name"].as_str().unwrap_or("") {
+                "read_file" | "file_outline" => read += 1,
+                "grep" | "search_project" | "find_symbol" | "web_search" => searched += 1,
+                "write_file" | "edit_file" => changed += 1,
+                "run_command" => ran += 1,
+                "fetch_url" => pages += 1,
+                _ => other += 1,
+            }
+        }
+    }
+    let many = |n: usize, one: &str, more: &str| if n == 1 { one.to_string() } else { more.replace('#', &n.to_string()) };
+    for (n, one, more) in [
+        (read, "read a file", "read # files"),
+        (searched, "searched once", "searched # times"),
+        (pages, "opened a page", "opened # pages"),
+        (changed, "changed a file", "made # file changes"),
+        (ran, "ran a command", "ran # commands"),
+        (other, "used a tool", "used # tools"),
+    ] {
+        if n > 0 {
+            parts.push(many(n, one, more));
+        }
+    }
+    let s = parts.join(" · ");
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 fn small_action(prefix: &str, id: &str, name: &'static str, tip: &str, t: Theme) -> gpui::Stateful<gpui::Div> {
     let hover = t.surface3;
     div()
@@ -1415,4 +1671,21 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
         });
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn steps_become_one_line() {
+        let tool = |name: &str| Message { id: name.into(), chat_id: "c".into(), seq: 1, role: "tool".into(), content: String::new(), reasoning: String::new(), meta: json!({"name": name}), compressed: false, created: 0 };
+        let (r, g) = (tool("read_file"), tool("grep"));
+        let steps = [Step::Think { id: "a", text: "x", secs: Some(50) }, Step::Tool(&r), Step::Tool(&r), Step::Think { id: "b", text: "y", secs: Some(35) }, Step::Tool(&g)];
+        assert_eq!(summary(&steps), "Thought for 1m 25s · read 2 files · searched once");
+        assert_eq!(summary(&[Step::Tool(&g)]), "Searched once");
+        assert_eq!(doing(&json!("read_file"), &json!("{\"path\":\"src/a.rs\"}")), "Reading src/a.rs");
+        assert_eq!(doing(&json!("grep"), &json!("")), "Searching");
+    }
 }

@@ -5,7 +5,8 @@
 //! Only this PC can reach it unless "network access" is on, which requires a key.
 //!
 //! Routes: `GET /v1/models`, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings` (also
-//! without `/v1`), `GET /health`. No CORS headers: web pages can't read its answers.
+//! without `/v1`), `GET /health`. `GET /` is Lumen for a phone's browser, with its data under `/lumen/`
+//! (phone.rs; always needs the key). No CORS headers: other web pages can't read its answers.
 
 use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
@@ -63,10 +64,13 @@ pub fn restart(app: &AppHandle) {
             })
         };
         loop {
-            let Ok((sock, peer)) = listener.accept().await else { continue };
-            let (state, upstream, key) = (state.clone(), upstream.clone(), key.clone());
+            let Ok((sock, peer)) = listener.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await; // (don't spin when out of sockets)
+                continue;
+            };
+            let (state, upstream, key, app) = (state.clone(), upstream.clone(), key.clone(), app.clone());
             tokio::spawn(async move {
-                if let Err(e) = handle(sock, &key, &state.local, upstream, || models_list(&state), || state.touch()).await {
+                if let Err(e) = handle(sock, &key, &state.local, upstream, || models_list(&state), || state.touch(), |m, p, b| crate::phone::route(&app, m, p, b)).await {
                     state.log(format!("[api] {peer}: {e}"));
                 }
             });
@@ -164,6 +168,7 @@ fn reason(code: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         411 => "Length Required",
@@ -172,6 +177,13 @@ fn reason(code: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "Error",
     }
+}
+
+async fn reply_bytes(sock: &mut TcpStream, ctype: &str, headers: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n", body.len());
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(body).await?;
+    sock.flush().await
 }
 
 async fn reply_json(sock: &mut TcpStream, code: u16, v: &Value) -> std::io::Result<()> {
@@ -194,14 +206,29 @@ async fn handle(
     upstream: Upstream,
     models: impl Fn() -> Value,
     touch: impl Fn(),
+    phone: impl Fn(&str, &str, &[u8]) -> crate::phone::Reply,
 ) -> Result<()> {
     let req = match tokio::time::timeout(std::time::Duration::from_secs(60), read_request(&mut sock)).await {
         Ok(Ok(r)) => r,
         Ok(Err((code, msg))) => return Ok(reply_json(&mut sock, code, &error_body(&msg, "invalid_request_error")).await?),
         Err(_) => return Ok(()),
     };
+    // the phone page: only the page, without any data, so it needs no key
+    if req.method == "GET" && req.path.is_empty() {
+        return Ok(reply_bytes(&mut sock, "text/html; charset=utf-8", crate::phone::PAGE_HEADERS, crate::phone::PAGE.as_bytes()).await?);
+    }
     if !key.is_empty() && req.auth.as_deref() != Some(&format!("Bearer {key}")) {
         return Ok(reply_json(&mut sock, 401, &error_body("missing or wrong API key (Authorization: Bearer <key>)", "authentication_error")).await?);
+    }
+    if let Some(path) = req.path.strip_prefix("/lumen/") {
+        if key.is_empty() {
+            return Ok(reply_json(&mut sock, 403, &error_body("set an API key in Lumen first", "authentication_error")).await?);
+        }
+        match phone(&req.method, path, &req.body) {
+            crate::phone::Reply::Json(code, v) => reply_json(&mut sock, code, &v).await?,
+            crate::phone::Reply::File(ctype, b) => reply_bytes(&mut sock, ctype, "Cache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n", &b).await?,
+        }
+        return Ok(());
     }
     let path = req.path.strip_prefix("/v1").unwrap_or(&req.path);
     match (req.method.as_str(), path) {
@@ -307,7 +334,7 @@ mod tests {
                     };
                     let inner = inner.clone();
                     tokio::spawn(async move {
-                        handle(s, "secret", &inner, up, || json!({"object": "list", "data": [{"id": "m.gguf"}]}), || {}).await.unwrap();
+                        handle(s, "secret", &inner, up, || json!({"object": "list", "data": [{"id": "m.gguf"}]}), || {}, |m, p, _| crate::phone::Reply::Json(200, json!([m, p]))).await.unwrap();
                     });
                 }
             });
@@ -338,6 +365,15 @@ mod tests {
             let r = c.post(format!("{base}/chat/completions")).bearer_auth("secret").json(&json!({"messages": []})).send().await.unwrap();
             assert_eq!(r.status(), 503);
             assert!(r.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().contains("No model"));
+            // the phone page is open, its data is not
+            let root = format!("http://127.0.0.1:{port}");
+            let r = c.get(&root).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            assert!(r.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+            assert!(!r.text().await.unwrap().contains("secret"));
+            assert_eq!(c.get(format!("{root}/lumen/state")).send().await.unwrap().status(), 401);
+            let r = c.post(format!("{root}/lumen/chats/x/send")).bearer_auth("secret").json(&json!({"text": "hi"})).send().await.unwrap();
+            assert_eq!(r.json::<Value>().await.unwrap(), json!(["POST", "chats/x/send"]));
         });
     }
 }

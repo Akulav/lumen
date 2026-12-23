@@ -66,7 +66,10 @@ pub struct Download {
 }
 
 pub struct Toast {
+    /// what is shown (a few lines), and the whole message for Copy
     pub text: String,
+    pub full: String,
+    pub since: Instant,
     pub bad: bool,
     pub until: Instant,
 }
@@ -96,6 +99,19 @@ pub struct Lumen {
     pub notice: Option<String>,
     pub chat_scroll: ScrollHandle,
     pub stick_bottom: bool,
+    /// following a reply glides instead of jumping: frames still to draw, and when the last one was
+    pub follow: u8,
+    pub follow_at: Instant,
+    /// when the running step (thinking, a tool) began
+    pub step_at: Instant,
+    /// messages that just arrived fade in
+    pub fresh: HashMap<String, Instant>,
+    /// the streamed reply parsed once per change, not once per frame
+    pub live_md: (usize, Arc<Vec<Block>>),
+    /// the page or chat on screen and since when (a short fade on a change)
+    pub shown: (Page, Option<String>, Instant),
+    pub born: Instant,
+    pub phone_qr: bool,
     pub renaming: Option<Editor>,
     pub editing: Option<(String, Editor)>,
     pub show_reasoning: HashSet<String>,
@@ -190,6 +206,14 @@ impl Lumen {
             notice: None,
             chat_scroll: ScrollHandle::new(),
             stick_bottom: true,
+            follow: 0,
+            follow_at: Instant::now(),
+            step_at: Instant::now(),
+            fresh: HashMap::new(),
+            live_md: (0, Arc::new(Vec::new())),
+            shown: (Page::Chat, None, Instant::now()),
+            born: Instant::now(),
+            phone_qr: false,
             renaming: None,
             editing: None,
             show_reasoning: HashSet::new(),
@@ -246,16 +270,21 @@ impl Lumen {
             me.open_chat(&first, cx);
             me.page = page;
         }
-        // a slow heartbeat only for what has no event: toasts expiring, read-aloud ending
+        // a heartbeat for what has no event: toasts leaving, read-aloud ending, and the soft pulse and the seconds
+        // of a running step (a slow beat: redrawing at the screen's full rate would take GPU time from the model)
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(700)).await;
+            cx.background_executor().timer(Duration::from_millis(80)).await;
             let alive = this.update(cx, |me, cx| {
-                let before = (me.toasts.len(), me.speaking.clone());
-                me.toasts.retain(|t| t.until > Instant::now());
-                if me.speaking.is_some() {
+                let now = Instant::now();
+                let leaving = me.toasts.iter().any(|t| t.until < now + TOAST_FADE);
+                me.toasts.retain(|t| t.until > now);
+                let was = me.speaking.is_some();
+                if was {
                     me.speaking = super::speech::speaking();
                 }
-                if before != (me.toasts.len(), me.speaking.clone()) {
+                let working = me.page == Page::Chat && me.open.as_ref().is_some_and(|o| o.busy);
+                let engine = matches!(me.info.state.as_str(), "starting" | "runtime") || !me.info.image_model.is_empty();
+                if leaving || was != me.speaking.is_some() || working || engine {
                     cx.notify();
                 }
             });
@@ -291,15 +320,12 @@ impl Lumen {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, bad: bool) {
-        // (a long error, like llama-server's last log lines, shows its start; the whole log is on the Models page)
+        // (a long error, like llama-server's last log lines, shows what it means; the rest can be copied)
         let full: String = text.into();
-        let mut text: String = full.lines().take(3).collect::<Vec<_>>().join("\n").chars().take(280).collect();
-        if text.len() < full.len() {
-            text.push('…');
-        }
+        let text = crate::server::brief(&full);
         self.toasts.retain(|t| t.text != text);
-        self.toasts.push(Toast { text, bad, until: Instant::now() + Duration::from_secs(if bad { 8 } else { 4 }) });
-        if self.toasts.len() > 4 {
+        self.toasts.push(Toast { text, full, bad, since: Instant::now(), until: Instant::now() + Duration::from_secs(if bad { 12 } else { 4 }) });
+        if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
     }
@@ -342,6 +368,9 @@ impl Lumen {
         self.folder_menu = false;
         self.page = Page::Chat;
         self.stick_bottom = true;
+        self.step_at = Instant::now();
+        self.fresh.clear();
+        self.live_md.0 = 0;
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -397,8 +426,12 @@ impl Lumen {
                     if was != self.info.state {
                         self.refresh_models();
                         if self.info.state == "error" && !self.info.message.is_empty() {
-                            let m = self.info.message.clone();
-                            self.toast(m, true);
+                            // (a reply that fails for this says so in its chat, once is enough)
+                            let in_chat = self.open.as_ref().is_some_and(|o| self.st.generations.lock().contains_key(&o.chat.id) || o.messages.last().is_some_and(|m| m.meta["kind"] == "error"));
+                            if !(in_chat && self.page == Page::Chat) {
+                                let m = self.info.message.clone();
+                                self.toast(m, true);
+                            }
                         }
                     }
                 }
@@ -476,6 +509,7 @@ impl Lumen {
         match kind.as_str() {
             "busy" => {
                 open.busy = p["busy"].as_bool().unwrap_or(false);
+                self.step_at = Instant::now();
                 if !open.busy {
                     self.live = None;
                     self.confirm = None;
@@ -491,10 +525,16 @@ impl Lumen {
                     let user = m.role == "user";
                     match open.messages.iter_mut().find(|x| x.id == m.id) {
                         Some(x) => *x = m,
-                        None => open.messages.push(m),
+                        None => {
+                            if m.role != "assistant" {
+                                self.fresh.insert(m.id.clone(), Instant::now());
+                            }
+                            open.messages.push(m);
+                        }
                     }
                     if m_is_tool(&open.messages) {
                         self.live = None;
+                        self.step_at = Instant::now();
                     }
                     if user {
                         self.stick_bottom = true;
@@ -509,6 +549,8 @@ impl Lumen {
             }
             "assistant_start" => {
                 self.live = Some(Live::default());
+                self.live_md.0 = 0;
+                self.step_at = Instant::now();
                 self.notice = None;
             }
             "delta" => {
@@ -529,6 +571,7 @@ impl Lumen {
                 if kind == "tool_start" {
                     l.content.clear();
                     l.reasoning.clear();
+                    self.step_at = Instant::now();
                 }
                 l.tool = Some(serde_json::json!({"name": name, "arguments": p["arguments"].clone()}));
             }
@@ -556,12 +599,22 @@ impl Lumen {
                 self.live = None;
             }
             "assistant_failed" => self.live = None,
+            "compress_progress" => {
+                if let Some(m) = open.messages.iter_mut().find(|m| p["id"] == m.id.as_str()) {
+                    m.meta["progress"] = p["progress"].clone();
+                }
+            }
+            "info" => {
+                let text = p["text"].as_str().unwrap_or_default().to_string();
+                self.toast(text, false);
+            }
             "notice" => {
                 self.notice = Some(match p["key"].as_str().unwrap_or_default() {
                     "serverRestarting" => "The model server stopped; restarting it and trying again…".to_string(),
                     "answerNow" => "Out of tool rounds: asking the model for its answer now.".to_string(),
                     "reloading" => "Loading the chat model…".to_string(),
                     "resizing" => "Loading the model again with the new context size…".to_string(),
+                    "painting" => "A picture is being made; this chat is next…".to_string(),
                     "waitingForModel" => "Waiting for the model to finish loading…".to_string(),
                     k => k.to_string(),
                 });
@@ -607,9 +660,7 @@ impl Lumen {
             }
             _ => {}
         }
-        if self.stick_bottom {
-            self.chat_scroll.scroll_to_bottom();
-        }
+        self.follow = 2; // (the new height is known after the next frame)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -781,6 +832,8 @@ impl Lumen {
 
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let pulse = self.pulse();
+        let busy_engine = !self.info.image_model.is_empty() || matches!(self.info.state.as_str(), "starting" | "runtime");
         let nav = |id: &'static str, name: &'static str, label: &'static str, page: Page, me: &Self, cx: &mut Context<Self>| {
             let on = me.page == page;
             let hover = t.surface3;
@@ -945,7 +998,7 @@ impl Lumen {
                             .items_center()
                             .gap(px(8.))
                             .text_size(px(12.5))
-                            .child(widgets::dot(status.1, 8.))
+                            .child(widgets::dot(status.1, 8.).when(busy_engine, |d| d.opacity(pulse)))
                             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status.0)),
                     )
                     .child(div().text_size(px(11.)).text_color(t.text3).child("Made by Akulav")),
@@ -958,6 +1011,8 @@ impl Lumen {
         let i = &self.info;
         let model = i.model.clone().unwrap_or_default().trim_end_matches(".gguf").to_string();
         match i.state.as_str() {
+            // a picture is being made: the chat model may be away for it, and comes back by itself
+            _ if !i.image_model.is_empty() => (format!("Image model: {}", i.image_model), t.glow),
             "ready" => (model, t.good),
             "starting" => (format!("Loading {model}… {:.0}%", i.progress * 100.0), t.warn),
             "runtime" => (i.message.clone(), t.warn),
@@ -987,25 +1042,90 @@ impl Lumen {
         cx.notify();
     }
 
-    fn render_toasts(&self) -> impl IntoElement {
-        let t = self.theme;
-        div().absolute().bottom(px(18.)).right(px(18.)).flex().flex_col().gap(px(8.)).max_w(px(440.)).children(self.toasts.iter().map(|toast| {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(10.))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(px(12.))
-                .bg(t.surface2)
-                .border_1()
-                .border_color(if toast.bad { t.bad } else { t.line2 })
-                .shadow_lg()
-                .text_size(px(13.))
-                .child(icon(if toast.bad { "warn" } else { "check" }, 16., if toast.bad { t.bad } else { t.good }))
-                .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(toast.text.clone()))
-        }))
+    /// 0.35..1, breathing: for whatever is running.
+    pub fn pulse(&self) -> f32 {
+        let s = self.born.elapsed().as_secs_f32();
+        0.675 + 0.325 * (s * 4.2).sin()
     }
+
+    /// Messages in the lower right corner. An exact width, so long text wraps inside the box (measured without one,
+    /// it kept the height of a single line and ran out of it).
+    fn render_toasts(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let width = (f32::from(window.viewport_size().width) - 36.).clamp(220., 380.);
+        let now = Instant::now();
+        let mut moving = false;
+        let items: Vec<_> = self
+            .toasts
+            .iter()
+            .enumerate()
+            .map(|(i, toast)| {
+                let enter = ease_out(toast.since.elapsed().as_secs_f32() / 0.22);
+                let leave = (toast.until.saturating_duration_since(now).as_secs_f32() / TOAST_FADE.as_secs_f32()).min(1.0);
+                moving |= enter < 1.0;
+                let color = if toast.bad { t.bad } else { t.good };
+                let (text, full) = (toast.text.clone(), toast.full.clone());
+                let close = toast.text.clone();
+                div()
+                    .id(("toast", i))
+                    .occlude()
+                    .relative()
+                    .left(px((1.0 - enter) * 28.))
+                    .opacity(enter.min(leave))
+                    .w(px(width))
+                    .flex()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line2)
+                    .shadow_lg()
+                    .child(div().flex_none().size(px(24.)).rounded(px(12.)).bg(gpui::Rgba { a: 0.14, ..color }).flex().items_center().justify_center().child(icon(if toast.bad { "warn" } else { "check" }, 14., color)))
+                    .child(
+                        div()
+                            .w(px(width - 26. - 24. - 10. - 10. - 24.))
+                            .flex_none()
+                            .pt(px(2.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .when(toast.bad, |d| d.child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("That didn't work")))
+                            .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(if toast.bad { t.text2 } else { t.text }).child(text))
+                            .when(toast.bad, |d| {
+                                d.child(div().flex().child(
+                                    div()
+                                        .id(("toast-copy", i))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .text_color(t.accent)
+                                        .hover(|s| s.opacity(0.7))
+                                        .child("Copy details")
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()))),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div().id(("toast-x", i)).flex_none().size(px(24.)).rounded(px(7.)).flex().items_center().justify_center().cursor_pointer().hover(move |s| s.bg(t.surface3)).child(icon("x", 13., t.text3)).on_click(cx.listener(move |me, _, _, cx| {
+                            me.toasts.retain(|x| x.text != close);
+                            cx.notify();
+                        })),
+                    )
+            })
+            .collect();
+        if moving {
+            window.request_animation_frame();
+        }
+        div().absolute().bottom(px(18.)).right(px(18.)).flex().flex_col().gap(px(8.)).children(items)
+    }
+}
+
+/// How long a corner message takes to fade out.
+const TOAST_FADE: Duration = Duration::from_millis(300);
+
+/// 0..1 → 0..1, quick at first and settling softly.
+pub fn ease_out(x: f32) -> f32 {
+    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
 }
 
 fn m_is_tool(msgs: &[Message]) -> bool {
@@ -1032,6 +1152,15 @@ impl Render for Lumen {
             Page::Settings => self.render_settings(window, cx).into_any_element(),
             Page::About => self.render_about(window, cx).into_any_element(),
         };
+        // another page or chat fades in
+        let chat = self.open.as_ref().map(|o| o.chat.id.clone());
+        if self.shown.0 != self.page || self.shown.1 != chat {
+            self.shown = (self.page, chat, Instant::now());
+        }
+        let shown = ease_out(self.shown.2.elapsed().as_secs_f32() / 0.18);
+        if shown < 1.0 {
+            window.request_animation_frame();
+        }
         let sidebar = self.render_sidebar(window, cx);
         div()
             .id("root")
@@ -1055,8 +1184,8 @@ impl Render for Lumen {
             .text_color(t.text)
             .font_family(FONT)
             .child(sidebar)
-            .child(div().flex_1().min_w(px(0.)).h_full().child(page))
-            .child(self.render_toasts())
+            .child(div().flex_1().min_w(px(0.)).h_full().opacity(0.25 + 0.75 * shown).child(page))
+            .child(self.render_toasts(window, cx))
             .children(self.new_project.as_ref().map(|p| self.render_new_project(p, window, cx)))
             .when_some(self.confirm_delete.clone(), |d, (kind, id)| d.child(self.render_delete_dialog(kind, id, cx)))
     }

@@ -68,7 +68,11 @@ async fn stream_inner(
     if body.get("model").is_none() {
         body["model"] = json!("local");
     }
-    let resp = state.local.post(format!("{base}/v1/chat/completions")).json(&body).send().await?;
+    // (Stop also works while the prompt is still being read, which takes a minute for a long chat on a slow GPU)
+    let resp = tokio::select! {
+        r = state.local.post(format!("{base}/v1/chat/completions")).json(&body).send() => r?,
+        _ = stopped(cancel) => return Ok(StreamResult { cancelled: true, ..Default::default() }),
+    };
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -87,11 +91,17 @@ async fn stream_inner(
     let mut n_tok: u32 = 0;
     let mut last_progress = Instant::now();
 
-    'outer: while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            res.cancelled = true;
-            break;
-        }
+    let mut done = false;
+    'outer: loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = stopped(cancel) => {
+                res.cancelled = true;
+                break;
+            }
+            c = stream.next() => c,
+        };
+        let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk?);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -100,6 +110,7 @@ async fn stream_inner(
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
+                done = true;
                 break 'outer;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
@@ -194,6 +205,10 @@ async fn stream_inner(
         }
     }
     *state.live_tps.write() = 0.0;
+    // the server went away in the middle (it closed the stream without an end): not a finished reply
+    if !done && !res.cancelled && res.finish_reason.is_empty() {
+        return Err(anyhow!("connection closed before the reply was finished"));
+    }
     if res.tps == 0.0 {
         if let Some(t0) = first_tok {
             let el = t0.elapsed().as_secs_f64();
@@ -212,6 +227,13 @@ async fn stream_inner(
     }
     res.tool_calls.retain(|t| !t.name.is_empty());
     Ok(res)
+}
+
+/// Resolves once `cancel` is set.
+async fn stopped(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
 }
 
 /// Non-interactive helper (titles, plans, JSON steps). Thinking off, optional JSON schema.

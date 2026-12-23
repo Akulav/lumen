@@ -303,6 +303,8 @@ pub struct LlmInfo {
     pub vision: bool,
     /// Set when the model was unloaded for being idle (minutes), so the UI can say why; 0 otherwise.
     pub idle_unloaded_min: u32,
+    /// The image model making a picture now (its name); empty otherwise. The chat model may have stepped aside for it.
+    pub image_model: String,
     /// When the current model became ready (ms), for the engine uptime.
     pub loaded_at: i64,
     /// Discrete GPUs the model is spread over (`vram_total` is their sum).

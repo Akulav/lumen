@@ -7,6 +7,35 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-23
+
+### Added
+
+- **Lumen on your phone**: Settings → Phone & API → *Use Lumen from your phone* shows a QR code; scan it and your chats open in the phone's browser, answered by this computer. Read, write, start chats, stop a reply, see generated images. It works on your own network and always needs the key; allowing commands stays on the computer. Apps that speak the OpenAI protocol can use the same address with `/v1`.
+- **Sharper images**: generated images are enlarged with an anime upscaler (Real-ESRGAN) and then drawn over a second time for fine detail. The upscaler (18 MB) is downloaded once; without it Lumen enlarges the plain way as before.
+- The status shows **the image model that is painting** instead of "No model loaded".
+- *Try again* and *Copy details* under a reply that failed, and *Jump to the latest* when you have scrolled up.
+- Animations: messages, pages and corner messages ease in, and running work pulses.
+
+### Changed
+
+- **Thinking and tool steps are one quiet line** ("Thought for 42s · read 3 files") that opens with a click, instead of a new block for every step. The chat glides to new text instead of jumping.
+- Corner messages are redesigned: fixed width, text that always fits, a close button, at most three at a time, and errors say what went wrong instead of showing the engine's log.
+
+### Fixed
+
+- **The endless compress → think → compress loop** on small context windows. Thinking is limited to what the window has left (it could be as long as the whole window), it no longer counts as used context, a long running task can be compressed in the middle, and compressing makes real room or doesn't run at all.
+- A reply that only thought and then stopped is asked again for the answer.
+- A reply that failed is recorded in the chat with its reason; it used to be a short corner message, and the chat looked as if it had just stopped.
+- Messages sent while an image was being made, or while the model was loading, could stay without an answer: they wait for the model now. Two loads at the same time can no longer get in each other's way.
+- Stop works while the model is still reading a long prompt, and while an image model downloads.
+- An answer cut off by a lost connection to the engine is reported instead of being kept as complete.
+- Making a picture could hang forever after the image engine refused a request. Lumen restarts the engine, and says so when a model file can't be used.
+- If the image engine doesn't start, the chat model is loaded again.
+- Changing a setting after switching models brought the previous model back at the next load.
+- Deleting or editing messages after a compression could leave a summary of messages that no longer exist.
+- The chat's header no longer overlaps on narrower windows.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

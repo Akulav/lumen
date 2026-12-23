@@ -19,7 +19,7 @@ each: what it does, how and why. How the parts fit together is in [ARCHITECTURE.
 
 ## Local API
 
-**Settings → Local API**, off by default. When on, other programs on this PC (editor plugins, scripts, any app that
+**Settings → Phone & API → Local API**, off by default. When on, other programs on this PC (editor plugins, scripts, any app that
 speaks the OpenAI protocol) use the model Lumen has loaded at `http://127.0.0.1:<port>/v1` (port **1235** by
 default). Why: one model in memory serves Lumen and your other tools, instead of each loading its own.
 
@@ -31,6 +31,7 @@ the last used model** when none is loaded (waiting while one loads), and streams
 | `GET` | `/v1/models` | `{"object": "list", "data": [{"id": "<model file>", "object": "model", "owned_by": "lumen", "created": 0}]}`: the loaded (or last) model |
 | `POST` | `/v1/chat/completions` | Passed to llama-server as is; `"stream": true` streams server-sent events |
 | `POST` | `/v1/completions`, `/v1/embeddings` | Same |
+| `GET` | `/` | Lumen's page for a phone's browser ([below](#lumen-on-a-phone)) |
 | `GET` | `/health` (or `/v1`) | `{"status": "ok", "server": "Lumen"}` |
 
 Every path also works without `/v1`. Request bodies follow the OpenAI API (llama-server accepts its usual extra
@@ -49,6 +50,25 @@ sampling fields too).
 curl http://127.0.0.1:1235/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
+
+### Lumen on a phone
+
+**Settings → Phone & API → Use Lumen from your phone** makes a key if there is none and turns on the API and its
+network access. The QR code holds `http://<this computer>:<port>/#key=<key>`: the part after `#` is never sent over the
+network, the page (`assets/phone.html`, served without a key because it holds no data) keeps it in the phone's browser.
+The page uses these paths, which **always** need the key, and which refuse everything (`403`) when no key is set:
+
+| Method | Path | Answer |
+|---|---|---|
+| `GET` | `/lumen/state` | `model`, `status` (a sentence), `thinking` (default of the Think switch), `chats` (newest 200) |
+| `POST` | `/lumen/chats` | A new chat: `{"id"}` |
+| `GET` | `/lumen/chats/{id}` | `title`, `busy`, `items` (`user`, `text`, `work`, `images`, `error`), `live` (the reply so far), `queued`, `asks` (a command waits for an OK on the computer) |
+| `POST` | `/lumen/chats/{id}/send` | `{"text", "think"?, "web"?}`; queued when a reply is running |
+| `POST` | `/lumen/chats/{id}/stop` | Stops the reply |
+| `GET` | `/lumen/images/{file}` | A picture from the chats, by plain file name |
+
+File contents, tool results and thinking text are left out; settings, files and allowing commands stay on the computer.
+The connection is plain HTTP, so use it on a network you trust; away from home, use a private network such as Tailscale.
 
 ## MCP servers
 

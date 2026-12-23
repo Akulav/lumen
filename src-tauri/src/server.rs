@@ -38,7 +38,7 @@ pub fn emit_status(app: &AppHandle) {
     let _ = app.emit("server-status", info);
 }
 
-fn set_status(app: &AppHandle, f: impl FnOnce(&mut crate::state::LlmInfo)) {
+pub(crate) fn set_status(app: &AppHandle, f: impl FnOnce(&mut crate::state::LlmInfo)) {
     {
         let state = app.state::<Arc<AppState>>();
         let mut i = state.info.write();
@@ -211,6 +211,7 @@ pub fn check_alive(app: &AppHandle) {
     }
 }
 
+static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static RECOVERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// After a connection error mid-request: if llama-server died (or stopped answering), restart the
@@ -274,6 +275,19 @@ pub async fn start_llm(app: &AppHandle, model_file: &str) -> Result<()> {
 /// n_ctx is read back from `/props` and drives the context meter.
 pub async fn start_llm_with(app: &AppHandle, model_file: &str, min_ctx: u32) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
+    // one load at a time: a message sent right when a picture is done used to race the reload after it. Whoever
+    // waited for the same model takes the one that just loaded.
+    let _one = match LOADING.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            let g = LOADING.lock().await;
+            let i = state.info.read().clone();
+            if i.state == "ready" && i.model.as_deref() == Some(model_file) && min_ctx <= i.n_ctx.max(i.ctx_asked) && i.engine_key == engine_key(&state.settings.read()) {
+                return Ok(());
+            }
+            g
+        }
+    };
     let model_path = state.paths.models.join(model_file);
     if !model_path.exists() {
         return Err(anyhow!("model not found: {model_file}"));
@@ -285,6 +299,7 @@ pub async fn start_llm_with(app: &AppHandle, model_file: &str, min_ctx: u32) -> 
         i.state = "runtime".into();
         i.model = Some(model_file.into());
         i.message = "Preparing llama.cpp runtime…".into();
+        i.image_model.clear(); // (the picture is done, or the user wants the chat model now)
     });
     let exe = match crate::runtime::ensure(app, &settings.backend, false).await {
         Ok(e) => e,
@@ -446,7 +461,20 @@ const RETRY_CTX: u32 = 8192;
 /// llama-server's log for a model or KV cache that did not fit in GPU memory (Vulkan, CUDA, ROCm, Metal).
 fn is_out_of_memory(log: &str) -> bool {
     let l = log.to_lowercase();
-    ["outofdevicememory", "out of memory", "failed to allocate", "cudamalloc failed", "hipmalloc failed", "insufficient memory"].iter().any(|k| l.contains(k))
+    ["outofdevicememory", "out of memory", "failed to allocate", "device memory allocation of size", "cudamalloc failed", "hipmalloc failed", "insufficient memory"].iter().any(|k| l.contains(k))
+}
+
+/// An error in a sentence or two for the window and the phone: without the server's log lines after it, and with what
+/// they mean when that is known. (The whole text is stored and can be copied.)
+pub fn brief(error: &str) -> String {
+    let said: Vec<&str> = error.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("[lumen]") && !l.starts_with("[llm]")).take(3).collect();
+    let mut s: String = said.join("\n").chars().take(400).collect();
+    if s.len() < error.trim().len() && is_out_of_memory(error) {
+        s.push_str("\nThe graphics card ran out of memory. Close other programs that use it, or pick a smaller model or context.");
+    } else if s.chars().count() == 400 {
+        s.push('…');
+    }
+    s
 }
 
 async fn read_n_ctx(http: &reqwest::Client, port: u16) -> Option<u32> {
@@ -553,6 +581,9 @@ mod tests {
         assert!(is_out_of_memory("[llm] ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory"));
         assert!(is_out_of_memory("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 1024 MiB on device 0: cudaMalloc failed: out of memory"));
         assert!(!is_out_of_memory("error loading model: invalid magic"));
+        let e = brief("llama-server exited (exit code: 1).\n[lumen] starting llama-server -m x\n[llm] ggml_vulkan: Device memory allocation of size 1073741824 failed.");
+        assert!(e.starts_with("llama-server exited (exit code: 1).\nThe graphics card ran out of memory") && !e.contains("[llm]"), "{e}");
+        assert_eq!(brief("No such file"), "No such file");
     }
 
     use super::*;

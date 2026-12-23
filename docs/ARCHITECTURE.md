@@ -40,6 +40,8 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 | `main.rs` | start-up (runtime download, hardware detection, the optional model load at start), the window, shutdown of child processes |
 | `host.rs` | what the backend used from Tauri, without it: `AppHandle` (shared state + event channel), `Emitter`, `State`, the tokio runtime |
 | `gui/` | the window: `app.rs` (state, events, sidebar, keyboard, toasts), `chat_view.rs`, `models_page.rs`, `settings_page.rs` (+ About), `markdown.rs` (Markdown + LaTeX→Unicode), `widgets.rs` (editor with caret, buttons, icons), `theme.rs`, `fit.rs` (does a model fit this PC), `speech.rs` (read aloud), `single_instance.rs` |
+| `api.rs` | the optional local OpenAI-compatible API (a proxy in front of llama-server) |
+| `phone.rs` + `assets/phone.html` | Lumen in a phone's browser, served by `api.rs` under `/` and `/lumen/` (always with the key) |
 | `commands.rs` | what the window asks of the backend (thin wrappers) |
 | `state.rs` | `AppState`, `Settings` (`LumenData/data/settings.json`), paths, logs |
 | `db.rs` | SQLite: projects, chats, messages, chunks, files |
@@ -88,6 +90,14 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 4. Tool calls run through `tools::run`. Changes to files get a backup first and show as diff cards with **Undo**;
    processes and MCP tools wait for the user's answer (`tool_confirm` → `confirm_tool`).
 5. The loop ends with a text answer (at most 40 rounds; a last round without tools forces one).
+6. A turn that fails is stored in the chat as an `event` message with the reason.
+
+**Room in the context window** (`chat.rs`): before every request `make_room` checks that the prompt leaves space for a
+reply (`reply_reserve`), shortens old tool results, and if that isn't enough compresses, also inside the running turn.
+`plan_cut` only compresses when it frees a worthwhile amount, and `tail_room` keeps fewer recent messages word for word
+when the instructions take most of a small window. `reply_limits` caps thinking (`thinking_budget_tokens`) at 3/5 of
+what is left: thinking as long as the window was what made it compress again and again. Token estimates learn from the
+last reply's real count. Model loads run one at a time (`server::LOADING`).
 
 ## Security model
 

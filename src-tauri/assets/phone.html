@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6fa">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0c11">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Lumen</title>
+<style>
+:root{--bg:#f4f6fa;--surface:#fff;--surface2:#e9edf4;--line:#141e3c1f;--text:#141821;--text2:#4b5261;--text3:#6b7282;--accent:#2d6fe8;--bubble:#e3ecfd;--code:#eceff5;--glow:#b06d00;--bad:#d70015}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0c11;--surface:#13161d;--surface2:#1b1f28;--line:#ffffff1f;--text:#f2f4f8;--text2:#c3c8d3;--text3:#868d9c;--accent:#5b9dff;--bubble:#1c2740;--code:#0f1218;--glow:#f5b94a;--bad:#ff6961}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit}
+button{border:0;background:none;padding:0;cursor:pointer;touch-action:manipulation}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.view{height:100dvh;display:flex;flex-direction:column;padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right)}
+[hidden]{display:none!important}
+header{display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 12px 10px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.icon{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;flex:none}
+.icon:active{background:var(--surface2)}
+.icon svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.scroll{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:12px 16px 20px}
+.status{font-size:13px;color:var(--text3);padding:10px 16px;overflow-wrap:anywhere}
+.row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:13px 14px;border-radius:12px;min-height:50px}
+.row:active{background:var(--surface2)}
+.row span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row small{color:var(--text3);font-size:12px;flex:none}
+#items{display:flex;flex-direction:column;gap:14px;max-width:760px;margin:0 auto}
+.user{align-self:flex-end;background:var(--bubble);border-radius:18px;padding:9px 14px;max-width:86%;white-space:pre-wrap;overflow-wrap:anywhere}
+.wait{opacity:.6}
+.text{overflow-wrap:anywhere}
+.text>*{margin:0 0 10px}.text>*:last-child{margin-bottom:0}
+.text h2,.text h3{font-size:18px;line-height:1.3}
+.text ul,.text ol{padding-left:22px}
+.text a{color:var(--accent)}
+.text code{background:var(--code);border-radius:5px;padding:1px 5px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace}
+.text pre{background:var(--code);border:1px solid var(--line);border-radius:10px;padding:11px;overflow-x:auto}
+.text pre code{padding:0;background:none;white-space:pre}
+.work{font-size:13.5px;color:var(--text3)}
+.now{color:var(--glow);animation:breathe 1.6s ease-in-out infinite}
+@keyframes breathe{50%{opacity:.45}}
+.err{border:1px solid var(--bad);border-radius:12px;padding:10px 13px;font-size:14px;overflow-wrap:anywhere}
+.pics{display:flex;flex-wrap:wrap;gap:8px}
+.pics img{max-width:100%;max-height:70vh;border-radius:12px;display:block}
+.user .pics img{max-height:160px}
+.in{animation:in .22s ease-out}
+@keyframes in{from{opacity:0;transform:translateY(8px)}}
+footer{padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+.box{display:flex;align-items:flex-end;gap:6px;background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:4px 4px 4px 14px;max-width:760px;margin:0 auto}
+textarea{flex:1;min-width:0;border:0;background:none;resize:none;outline:0;padding:9px 0;max-height:34vh;line-height:24px;height:42px}
+textarea:focus-visible{outline:0}
+.box:focus-within{border-color:var(--accent)}
+.go{width:42px;height:42px;border-radius:21px;background:var(--accent);color:#fff}
+@media(prefers-color-scheme:dark){.go{color:#0a0c11}}
+.go:disabled{opacity:.4}
+.opts{display:flex;gap:8px;max-width:760px;margin:0 auto 8px}
+.pill{border:1px solid var(--line);border-radius:18px;padding:7px 14px;font-size:14px;color:var(--text2);min-height:36px}
+.pill[aria-pressed=true]{background:var(--bubble);color:var(--accent);border-color:var(--accent)}
+#ask{max-width:420px;margin:auto;padding:24px;display:flex;flex-direction:column;gap:14px}
+#ask input{padding:13px;border-radius:12px;border:1px solid var(--line);background:var(--surface);width:100%}
+.main{background:var(--accent);color:#fff;border-radius:12px;padding:13px;font-weight:600}
+@media(prefers-color-scheme:dark){.main{color:#0a0c11}}
+p{margin:0}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<form id="ask" hidden>
+  <h1 style="margin:0;font-size:24px">Lumen</h1>
+  <p id="why" style="color:var(--text2)">Scan the QR code in Lumen on your computer (Settings, Phone &amp; API), or type the key shown there.</p>
+  <label>Key<input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <button class="main">Connect</button>
+</form>
+<div class="view" id="list" hidden>
+  <header><h1>Lumen</h1><button class="icon" id="new" aria-label="New chat"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></header>
+  <div class="status" id="status" role="status"></div>
+  <div class="scroll" id="chats" style="padding:0 6px 20px"></div>
+</div>
+<div class="view" id="chat" hidden>
+  <header><button class="icon" id="back" aria-label="All chats"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><h1 id="title"></h1></header>
+  <div class="scroll" id="scroll"><div id="items"></div></div>
+  <footer>
+    <div class="opts"><button class="pill" id="think" aria-pressed="true">Think</button><button class="pill" id="web" aria-pressed="false">Web</button></div>
+    <div class="box"><textarea id="text" rows="1" placeholder="Message Lumen" aria-label="Message"></textarea>
+      <button class="icon go" id="stop" aria-label="Stop" hidden><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
+      <button class="icon go" id="send" aria-label="Send" disabled><svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>
+  </footer>
+</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const hash=new URLSearchParams(location.hash.slice(1));
+let key='';
+try{key=localStorage.getItem('lumen-key')||''}catch(e){}
+if(hash.get('key')){key=hash.get('key');save();history.replaceState(null,'','/')}
+function save(){try{localStorage.setItem('lumen-key',key)}catch(e){}}
+let open=null,timer=0,ticket=0,first=true,pics=new Map();
+async function api(path,body){
+  const r=await fetch('/lumen/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+key},body:body===undefined?undefined:JSON.stringify(body)});
+  if(r.status===401||r.status===403){ask('That key was not accepted. Scan the QR code again, or type the key.');throw 0}
+  if(!r.ok){let m='Something went wrong';try{m=(await r.json()).error.message}catch(e){}throw new Error(m)}
+  return r;
+}
+function show(id){for(const v of ['ask','list','chat'])$(v).hidden=v!==id}
+function ask(why){clearTimeout(timer);ticket++;if(why)$('why').textContent=why;show('ask')}
+const esc=s=>s.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+// Markdown, small: everything is escaped first, only http(s) links become links
+function inline(s){
+  const keep=[];
+  s=s.replace(/`([^`\n]+)`/g,(_,c)=>{keep.push('<code>'+esc(c)+'</code>');return '\u0001'+(keep.length-1)+'\u0001'});
+  s=esc(s).replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/(^|[^*\w])\*([^*\n]+)\*/g,'$1<i>$2</i>');
+  return s.replace(/\u0001(\d+)\u0001/g,(_,i)=>keep[i]||'');
+}
+function md(src){
+  let out='',list='',para=[],code=null;
+  const end=()=>{if(para.length){out+='<p>'+para.map(inline).join('<br>')+'</p>';para=[]}if(list){out+='</'+list+'>';list=''}};
+  for(const l of src.replace(/\u0001/g,'').split('\n')){
+    if(code!==null){if(/^\s*```/.test(l)){out+='<pre><code>'+esc(code.join('\n'))+'</code></pre>';code=null}else code.push(l);continue}
+    let m;
+    if(/^\s*```/.test(l)){end();code=[]}
+    else if(m=l.match(/^#{1,6}\s+(.*)/)){end();out+='<h3>'+inline(m[1])+'</h3>'}
+    else if(m=l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)/)){const k=m[1]?'ol':'ul';if(list!==k){end();list=k;out+='<'+k+(m[1]?' start="'+m[1]+'"':'')+'>'}out+='<li>'+inline(m[2])+'</li>'}
+    else if(!l.trim())end();
+    else{if(list)end();para.push(l)}
+  }
+  if(code!==null)out+='<pre><code>'+esc(code.join('\n'))+'</code></pre>';
+  end();return out;
+}
+const took=s=>s<60?s+'s':Math.floor(s/60)+'m '+String(s%60).padStart(2,'0')+'s';
+function el(cls,text){const d=document.createElement('div');d.className=cls;if(text!==undefined)d.textContent=text;return d}
+function images(files){
+  const d=el('pics');
+  for(const f of files){
+    const i=document.createElement('img');i.alt='Picture';d.append(i);
+    if(!pics.has(f))pics.set(f,api('images/'+encodeURIComponent(f)).then(r=>r.blob()).then(b=>URL.createObjectURL(b)).catch(()=>{pics.delete(f);return ''}));
+    pics.get(f).then(u=>{if(u){i.onload=()=>{if(near)bottom()};i.src=u}else i.remove()});
+  }
+  return d;
+}
+function item(x){
+  if(x.k==='user'){const d=el('user',x.text);if(x.images.length)d.append(images(x.images));return d}
+  if(x.k==='text'){const d=el('text');d.innerHTML=md(x.text);return d}
+  if(x.k==='images')return images(x.images);
+  if(x.k==='error')return el('err','The reply stopped with an error: '+x.text);
+  if(x.k==='wait'){return el('user wait',x.text)}
+  if(x.k==='now')return el('work now',x.text);
+  const p=[];if(x.secs)p.push('Thought for '+took(x.secs));if(x.steps)p.push(x.steps+(x.steps===1?' step':' steps'));
+  return el('work',p.join(' · ')||'Thought about it');
+}
+const TOOLS={read_file:'Reading a file',grep:'Searching the files',search_project:'Searching the files',web_search:'Searching the web',fetch_url:'Opening a page',run_command:'Running a command',edit_file:'Editing a file',write_file:'Writing a file',generate_image:'Making a picture'};
+let shown=[],near=true;
+const bottom=()=>{$('scroll').scrollTop=$('scroll').scrollHeight};
+$('scroll').addEventListener('scroll',()=>{const s=$('scroll');near=s.scrollHeight-s.scrollTop-s.clientHeight<80},{passive:true});
+function draw(c){
+  $('title').textContent=c.title;
+  const all=c.items.slice(),l=c.live;
+  if(l&&l.content)all.push({k:'text',text:l.content});
+  if(c.busy&&(!l||!l.content||l.tool))all.push({k:'now',text:c.asks?'Waiting for your OK on the computer':l&&l.tool?(TOOLS[l.tool]||'Using a tool')+'…':l&&l.thinking?'Thinking…':'Working…'});
+  for(const q of c.queued)all.push({k:'wait',text:q});
+  const box=$('items'),keys=all.map(x=>JSON.stringify(x));
+  // only what changed is drawn again
+  for(let i=0;i<keys.length;i++){
+    if(shown[i]===keys[i])continue;
+    const n=item(all[i]);
+    if(!first&&i>=shown.length)n.classList.add('in');
+    if(box.children[i])box.children[i].replaceWith(n);else box.append(n);
+  }
+  while(box.children.length>keys.length)box.lastChild.remove();
+  const changed=keys.length!==shown.length||keys.some((k,i)=>k!==shown[i]);
+  shown=keys;
+  $('stop').hidden=!c.busy;
+  if(changed&&(near||first))bottom();
+  first=false;
+}
+async function tick(){
+  clearTimeout(timer);const my=++ticket;let wait=4000;
+  if(document.hidden)return;
+  try{
+    if(open){const c=await(await api('chats/'+open)).json();if(my!==ticket)return;draw(c);wait=c.busy?500:3000}
+    else{const s=await(await api('state')).json();if(my!==ticket)return;list(s)}
+  }catch(e){
+    if(my!==ticket||e===0)return;
+    if(open)$('title').textContent='Reconnecting…';else $('status').textContent='Can\u2019t reach the computer. Is Lumen running, and is the phone on the same Wi-Fi?';
+  }
+  timer=setTimeout(tick,wait);
+}
+function list(s){
+  $('status').textContent=(s.model?s.model+' · ':'')+s.status;
+  const box=$('chats');box.replaceChildren();
+  for(const c of s.chats){
+    const b=document.createElement('button');b.className='row';
+    const n=document.createElement('span');n.textContent=c.title;b.append(n);
+    const t=document.createElement('small');t.textContent=c.busy?'answering…':new Date(c.updated).toLocaleDateString(undefined,{day:'numeric',month:'short'});b.append(t);
+    b.onclick=()=>go(c.id);box.append(b);
+  }
+  if(!s.chats.length)box.append(el('status','No chats yet. Tap + to start one.'));
+}
+function go(id,push=true){
+  open=id;shown=[];first=true;near=true;$('items').replaceChildren();$('title').textContent='';
+  if(push)history.pushState({id},'');show(id?'chat':'list');tick();
+}
+addEventListener('popstate',e=>go(e.state&&e.state.id||null,false));
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('ask').hidden)tick()});
+$('back').onclick=()=>{if(history.state&&history.state.id)history.back();else go(null,false)};
+$('new').onclick=async()=>{try{go((await(await api('chats',{})).json()).id);$('text').focus()}catch(e){if(e)$('status').textContent=e.message}};
+for(const id of ['think','web'])$(id).onclick=()=>$(id).setAttribute('aria-pressed',$(id).getAttribute('aria-pressed')!=='true');
+const on=id=>$(id).getAttribute('aria-pressed')==='true';
+const size=()=>{const t=$('text');t.style.height='42px';t.style.height=t.scrollHeight+'px';$('send').disabled=!t.value.trim()};
+$('text').oninput=size;
+$('send').onclick=async()=>{
+  const t=$('text').value.trim();if(!t||!open)return;
+  const id=open;$('send').disabled=true;
+  try{await api('chats/'+id+'/send',{text:t,think:on('think'),web:on('web')});$('text').value='';near=true;setTimeout(tick,150)}
+  catch(e){if(e)$('title').textContent='Not sent: '+(e.message||'no connection')}
+  size();
+};
+$('stop').onclick=()=>api('chats/'+open+'/stop',{}).then(tick,()=>{});
+$('ask').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();if(key){save();$('key').value='';start()}};
+async function start(){
+  show('list');
+  try{const s=await(await api('state')).json();$('think').setAttribute('aria-pressed',s.thinking);list(s)}catch(e){if(e===0)return}
+  // (a reload stays in the chat it was in)
+  if(history.state&&history.state.id)return go(history.state.id,false);
+  tick();
+}
+key?start():ask();
+</script>
+</body>
+</html>

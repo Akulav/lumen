@@ -20,7 +20,10 @@ pub fn set_settings(app: AppHandle, state: S, mut settings: Settings) -> R<()> {
     crate::mcp::parse_config(&settings.mcp_config).map_err(e)?;
     let mcp_changed = {
         let mut cur = state.settings.write();
-        settings.last_n_ctx = cur.last_n_ctx; // the backend's to set; the window's copy may be older
+        // the backend's to set; the window's copy may be older (changing any setting after switching models used to
+        // bring the previous model back at the next load)
+        settings.last_n_ctx = cur.last_n_ctx;
+        settings.last_model = cur.last_model.clone();
         let changed = cur.mcp_config != settings.mcp_config;
         let api_changed = (cur.api_enabled, cur.api_port, &cur.api_key, cur.api_lan) != (settings.api_enabled, settings.api_port, &settings.api_key, settings.api_lan);
         *cur = settings;
@@ -240,7 +243,7 @@ pub fn edit_and_resend(app: AppHandle, state: S, chat_id: String, message_id: St
     let research = m.meta["research"].as_bool().unwrap_or(false);
     // (the edited message keeps its attachments)
     let keep = Some(m.meta.clone());
-    state.db.truncate_from(&chat_id, m.seq).map_err(e)?;
+    chat::truncate(&state, &chat_id, m.seq).map_err(e)?;
     crate::host::async_runtime::spawn(async move {
         let _ = chat::send(app, SendOpts { chat_id, text, think, web, research, attachments: vec![], keep }).await;
     });

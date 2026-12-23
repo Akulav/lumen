@@ -309,6 +309,41 @@ pub fn lora_path(state: &AppState, l: &ImageLora) -> PathBuf {
     root(state).join("loras").join(l.file)
 }
 
+/// The anime upscaler that enlarges a picture before the second pass redraws detail into it (High and Ultra): the
+/// method of our ai-girlfriend project. Sharp before the redraw, so a gentle one is enough; enlarging the latent
+/// itself needed a strong redraw and left fine lines.
+const UPSCALER: &str = "RealESRGAN_x4plus_anime_6B";
+const UPSCALER_URL: &str = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth";
+const UPSCALER_SHA: &str = "f872d837d3c90ed2e05227bed711af5671a6fd1c9f7d7e91c911a61f155e99da";
+
+fn upscalers_dir(state: &AppState) -> PathBuf {
+    root(state).join("upscalers")
+}
+
+/// The upscaler for the second pass: the anime model (18 MB, downloaded once), or a plain Lanczos resize while it
+/// can't be had.
+async fn ensure_upscaler(app: &AppHandle, cancel: Arc<AtomicBool>) -> &'static str {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let dest = upscalers_dir(&state).join(format!("{UPSCALER}.pth"));
+    if dest.exists() {
+        return UPSCALER;
+    }
+    match crate::download::download(app, "img:upscaler", "Anime upscaler", UPSCALER_URL, &dest, Some(UPSCALER_SHA), cancel).await {
+        Ok(()) if dest.exists() => UPSCALER,
+        r => {
+            state.log(format!("[images] the anime upscaler could not be downloaded ({:?}): using a plain resize", r.err().map(|e| e.to_string())));
+            "Lanczos"
+        }
+    }
+}
+
+/// The request's second pass: three quarters of the first one's steps (at least 12; a turbo LoRA keeps its 8).
+fn hires_params(upscaler: &str, scale: f32, steps: u32, turbo: bool) -> Value {
+    let strength = if upscaler == "Lanczos" && scale <= 1.5 { 0.40 } else { 0.38 };
+    let steps = if turbo { steps } else { (steps * 3 / 4).max(12) };
+    json!({"enabled": true, "upscaler": upscaler, "scale": scale, "steps": steps, "denoising_strength": strength, "upscale_tile_size": 128})
+}
+
 const SERVER: &str = if cfg!(windows) { "sd-server.exe" } else { "sd-server" };
 
 /// The stable-diffusion.cpp build for Lumen's engine choice: Windows has Vulkan / CUDA 12 / ROCm / CPU,
@@ -623,13 +658,32 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
     let dl_cancel = Arc::new(AtomicBool::new(false));
 
     progress(app, chat_id, call_id, "Getting the image engine ready…", None, &[]);
+    let ckpt = checkpoint_path(&state, &model);
+    let mut upscaler = "";
+    let files = async {
     let exe = ensure_runtime(app, flav, dl_cancel.clone()).await?;
     progress(app, chat_id, call_id, &format!("Getting {} ready (first use downloads ~{:.1} GB)…", model.name, model.size_gb), None, &[]);
-    let ckpt = checkpoint_path(&state, &model);
     ensure_file(app, model.repo, model.file, &ckpt, model.name, dl_cancel.clone()).await?;
     for l in &loras {
         ensure_file(app, l.repo, l.file, &lora_path(&state, l), l.name, dl_cancel.clone()).await?;
     }
+    if qual.hires > 0.0 {
+        upscaler = ensure_upscaler(app, dl_cancel.clone()).await;
+    }
+    Ok::<PathBuf, anyhow::Error>(exe)
+    };
+    // (Stop also ends a download it started; what is there is kept and continued next time)
+    let watch = async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        dl_cancel.store(true, Ordering::Relaxed);
+        std::future::pending::<()>().await
+    };
+    let exe = tokio::select! {
+        r = files => r?,
+        _ = watch => unreachable!("never ends"),
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow!("stopped"));
     }
@@ -643,6 +697,8 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
         (gib(i.vram_total), gib(i.ram_total), llm)
     };
     let unloaded = must_unload(vram, ram, llm_gib, need);
+    // (the window names the image model instead of "No model loaded" while the chat model is away)
+    crate::server::set_status(app, |i| i.image_model = model.name.to_string());
     if unloaded {
         progress(app, chat_id, call_id, "Making room on the GPU: the chat model steps aside (it comes back with your next message)…", None, &[]);
         state.log(format!("[images] unloading the chat model: {vram:.1} GiB VRAM, chat model {llm_gib:.1} GiB, image needs {need:.1} GiB"));
@@ -663,29 +719,68 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
         "--model-dir".into(),
         root(&state).to_string_lossy().into(),
         "--no-media-view".into(),
+        "--hires-upscalers-dir".into(),
+        upscalers_dir(&state).to_string_lossy().into(),
     ];
     if offload {
         args.push("--offload-to-cpu".into());
     }
-    let (mut child, _pid) = crate::server::spawn_server(&state, &exe, &args)?;
-    crate::server::spawn_logger(&mut child, state.logs.clone(), "sd", None);
     let base = format!("http://127.0.0.1:{port}");
     let (fw, fh) = if qual.hires > 0.0 { ((w as f32 * qual.hires) as u32, (h as f32 * qual.hires) as u32) } else { (w, h) };
     // one engine for the whole batch; each picture is saved as soon as it is done, so a stop or a failure
     // halfway keeps the ones already made
     let mut images: Vec<Image> = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
-    match connect(&state, &base, &mut child, &model, &loras, cancel).await {
-        Err(e) => failed = Some(e),
-        Ok((ckpt_id, lora_list)) => {
+    let _ = std::fs::create_dir_all(upscalers_dir(&state));
+    // (an engine that can't start must not leave early: the chat model comes back below)
+    let mut child = match crate::server::spawn_server(&state, &exe, &args) {
+        Ok((mut c, _pid)) => {
+            crate::server::spawn_logger(&mut c, state.logs.clone(), "sd", None);
+            Some(c)
+        }
+        Err(e) => {
+            failed = Some(e);
+            None
+        }
+    };
+    let ready = match child.as_mut() {
+        Some(c) => connect(&state, &base, c, &model, &loras, cancel).await,
+        None => Err(anyhow!("the image engine could not be started")),
+    };
+    match (ready, child.as_mut()) {
+        (Err(e), _) => {
+            failed.get_or_insert(e);
+        }
+        (_, None) => {}
+        (Ok((ckpt_id, lora_list)), Some(child)) => {
             let n = prompts.len();
-            let job = Job { state: &state, app, chat_id, call_id, base: &base, ckpt_id: &ckpt_id, loras: &lora_list, model: &model, size: (w, h), qual: &qual, turbo };
+            let mut job = Job { state: &state, app, chat_id, call_id, base: &base, ckpt_id: &ckpt_id, loras: &lora_list, model: &model, size: (w, h), qual: &qual, turbo, upscaler };
             for (i, p) in prompts.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let seed = if req.seed >= 0 { (req.seed + i as i64) % 2_147_483_647 } else { (crate::state::now_ms() + i as i64 * 7919) % 2_147_483_647 };
-                match paint(&job, &mut child, p, &req.negative, seed, (i, n), &images, cancel).await {
+                let mut r = paint(&job, child, p, &req.negative, seed, (i, n), &images, cancel).await;
+                // the upscaler model itself refused (the engine still runs): a plain resize does it
+                if r.is_err() && job.upscaler == UPSCALER && !cancel.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
+                    state.log(format!("[images] retrying without the upscaler model: {:?}", r.as_ref().err().map(|e| e.to_string())));
+                    job.upscaler = "Lanczos";
+                    // (sd-server answers no further job after one it refused: start a fresh one)
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    match crate::server::spawn_server(&state, &exe, &args) {
+                        Ok((mut c, _pid)) => {
+                            crate::server::spawn_logger(&mut c, state.logs.clone(), "sd", None);
+                            *child = c;
+                            r = match connect(&state, &base, child, &model, &loras, cancel).await {
+                                Ok(_) => paint(&job, child, p, &req.negative, seed, (i, n), &images, cancel).await,
+                                Err(e) => Err(e),
+                            };
+                        }
+                        Err(e) => r = Err(e),
+                    }
+                }
+                match r {
                     Ok((png, elapsed, prompt, negative)) => {
                         let file = format!("{}.png", crate::state::new_id());
                         if let Err(e) = std::fs::write(state.paths.attachments.join(&file), &png) {
@@ -723,19 +818,33 @@ pub async fn generate(app: &AppHandle, chat_id: &str, call_id: &str, req: Reques
             }
         }
     }
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    if let Some(mut c) = child {
+        let _ = c.start_kill();
+        let _ = c.wait().await;
+    }
     // the chat model stepped aside for the image: bring it back now (in the background, so the picture shows
     // at once), instead of leaving nothing loaded until the next message
+    let mut coming_back = false;
     if unloaded {
         if let Some(m) = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists()) {
             let app = app.clone();
+            coming_back = true;
+            // (at once, not when the task gets its turn: a message queued meanwhile must see that it is loading)
+            crate::server::set_status(&app, |i| {
+                i.state = "runtime".into();
+                i.model = Some(m.clone());
+                i.message = "Bringing the chat model back…".into();
+                i.image_model.clear();
+            });
             crate::host::async_runtime::spawn(async move {
                 if let Err(e) = crate::server::start_llm(&app, &m).await {
                     app.state::<Arc<AppState>>().log(format!("[images] reloading the chat model failed: {e}"));
                 }
             });
         }
+    }
+    if !coming_back {
+        crate::server::set_status(app, |i| i.image_model.clear());
     }
     if images.is_empty() {
         return Err(match failed {
@@ -759,6 +868,7 @@ struct Job<'a> {
     size: (u32, u32),
     qual: &'a Quality,
     turbo: bool,
+    upscaler: &'a str,
 }
 
 /// Waits until sd-server answers, then names the checkpoint and the LoRAs the way the server does.
@@ -781,7 +891,7 @@ async fn connect(state: &AppState, base: &str, child: &mut tokio::process::Child
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     // file ids as the server names them
-    let files: Value = http.get(format!("{base}/sdcpp/v1/model-files")).send().await?.json().await?;
+    let files: Value = http.get(format!("{base}/sdcpp/v1/model-files")).timeout(Duration::from_secs(60)).send().await?.json().await?;
     let ckpt_id = files["files"]
         .as_array()
         .into_iter()
@@ -789,8 +899,9 @@ async fn connect(state: &AppState, base: &str, child: &mut tokio::process::Child
         .find(|f| f["relative_path"].as_str().or(f["id"].as_str()).is_some_and(|p| p.replace('\\', "/").ends_with(model.file)))
         .and_then(|f| f["id"].as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("checkpoints/{}", model.file));
-    let caps: Value = http.get(format!("{base}/sdcpp/v1/capabilities")).send().await?.json().await?;
+        // (a job with a model it doesn't know would leave the engine hanging)
+        .ok_or_else(|| anyhow!("the image engine can't use {} ({}). Download it again in Settings → Images; a linked folder doesn't work.", model.file, files["errors"][0]["message"].as_str().unwrap_or("not found in imagegen/checkpoints")))?;
+    let caps: Value = http.get(format!("{base}/sdcpp/v1/capabilities")).timeout(Duration::from_secs(60)).send().await?.json().await?;
     let lora_list: Vec<Value> = loras
         .iter()
         .map(|l| {
@@ -812,7 +923,7 @@ async fn connect(state: &AppState, base: &str, child: &mut tokio::process::Child
 #[allow(clippy::too_many_arguments)]
 async fn paint(job: &Job<'_>, child: &mut tokio::process::Child, user_prompt: &str, user_negative: &str, seed: i64, (i, n): (usize, usize), done: &[Image], cancel: &AtomicBool) -> Result<(Vec<u8>, u64, String, String)> {
     use base64::Engine;
-    let Job { state, app, chat_id, call_id, base, ckpt_id, loras: lora_list, model, size: (w, h), qual, turbo } = *job;
+    let Job { state, app, chat_id, call_id, base, ckpt_id, loras: lora_list, model, size: (w, h), qual, turbo, upscaler } = *job;
     let http = &state.local;
     let prompt = format!("{}{}", model.prefix, user_prompt.trim());
     let negative = [model.negative, user_negative.trim(), extra_negative(user_prompt)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
@@ -834,10 +945,10 @@ async fn paint(job: &Job<'_>, child: &mut tokio::process::Child, user_prompt: &s
         "preview": "none",
     });
     if qual.hires > 0.0 {
-        body["hires"] = json!({"enabled": true, "upscaler": "Latent (bicubic antialiased)", "scale": qual.hires, "steps": (steps / 2).max(8), "denoising_strength": 0.45});
+        body["hires"] = hires_params(upscaler, qual.hires, steps, turbo);
         body["vae_tiling_params"] = json!({"enabled": true});
     }
-    let resp = http.post(format!("{base}/sdcpp/v1/img_gen")).json(&body).send().await?;
+    let resp = http.post(format!("{base}/sdcpp/v1/img_gen")).json(&body).timeout(Duration::from_secs(60)).send().await.map_err(|e| anyhow!("the image engine doesn't answer: {e}"))?;
     if !resp.status().is_success() {
         let t = resp.text().await.unwrap_or_default();
         return Err(anyhow!("the image engine refused the job: {}", t.chars().take(400).collect::<String>()));
@@ -877,7 +988,7 @@ async fn paint(job: &Job<'_>, child: &mut tokio::process::Child, user_prompt: &s
             "sampling" => {
                 let (d, t) = (p["completed"].as_f64().unwrap_or(0.0), p["total"].as_f64().unwrap_or(1.0).max(1.0));
                 let within = (pass - 1.0 + d / t) / passes;
-                (format!("{} step {}/{}", if pass > 1.0 { "Upscaling ·" } else { "Painting ·" }, d as u32, t as u32), Some(0.08 + 0.84 * within as f32))
+                (format!("{} step {}/{}", if pass > 1.0 { "Adding detail ·" } else { "Painting ·" }, d as u32, t as u32), Some(0.08 + 0.84 * within as f32))
             }
             "vae_decode" | "encoding" => ("Finishing the image…".to_string(), Some(0.95)),
             "conditioning" => ("Reading the prompt…".to_string(), Some(0.06)),
@@ -909,6 +1020,15 @@ mod tests {
         assert!(check_prompt("kidney beans and a minority report poster").is_ok());
         assert_eq!(extra_negative("a child flying a kite"), "nsfw, nude, naked, sexual, lingerie, cleavage");
         assert_eq!(extra_negative("1girl, beach"), "child, loli, shota, underage");
+    }
+
+    /// The second pass as ai-girlfriend does it: anime upscaler, then a gentle redraw with 3/4 of the steps.
+    #[test]
+    fn second_pass_settings() {
+        let p = hires_params(UPSCALER, 2.0, 28, false);
+        assert_eq!((p["upscaler"].as_str(), p["steps"].as_u64(), p["denoising_strength"].as_f64()), (Some("RealESRGAN_x4plus_anime_6B"), Some(21), Some(0.38)));
+        assert_eq!(hires_params("Lanczos", 1.5, 12, false)["steps"], 12);
+        assert_eq!(hires_params(UPSCALER, 1.5, 8, true)["steps"], 8);
     }
 
     /// A batch's progress runs once from 0 to 1 over all its pictures; a single picture keeps plain labels.

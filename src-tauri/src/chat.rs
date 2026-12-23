@@ -362,6 +362,8 @@ pub fn stop_all(state: &AppState) {
 /// between tool rounds) or starts the next turn when the reply ends.
 pub struct Queued {
     pub text: String,
+    pub think: bool,
+    pub web: bool,
     pub attachments: Vec<Attachment>,
 }
 
@@ -387,8 +389,29 @@ async fn take_queued(app: &AppHandle, state: &AppState, chat_id: &str, project: 
 
 /// Brings the chat model back when none is loaded (idle unload, unloaded by hand, stepped aside for an image), or
 /// waits for one that is loading. The user's message is already in the chat while this runs.
-async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str) -> Result<()> {
+async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str, cancel: &AtomicBool) -> Result<()> {
     let chat = state.db.chat(chat_id)?;
+    // another chat's picture is being made and the chat model stepped aside for it: loading it now would take the
+    // GPU memory away from the image
+    let painting = || !state.info.read().image_model.is_empty() && state.llm_url().is_none() && !loading(state);
+    if painting() {
+        emit(app, chat_id, "notice", json!({"key": "painting"}));
+        while painting() && !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    if loading(state) {
+        emit(app, chat_id, "notice", json!({"key": "waitingForModel"}));
+        for _ in 0..2400 {
+            if !loading(state) || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(()); // (the turn sees the stop itself)
+    }
     if state.llm_url().is_some() {
         // a new context size (or KV cache, MoE layers) applies from this message: load the model again with it,
         // unless another chat is answering right now (then it waits for a later message)
@@ -402,28 +425,21 @@ async fn ensure_model(app: &AppHandle, state: &AppState, chat_id: &str) -> Resul
         }
         return Ok(());
     }
-    let loading = || matches!(state.info.read().state.as_str(), "starting" | "runtime");
-    if !loading() {
-        let last = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists());
-        let m = last.ok_or_else(|| anyhow!("No model is loaded yet. Open Models and load one."))?;
-        emit(app, chat_id, "notice", json!({"key": "reloading"}));
-        // (a chat limit above the engine's size and the last window is asked for right away)
-        let (size, last) = { let s = state.settings.read(); (s.ctx_size, s.last_n_ctx) };
-        let min = chat.as_ref().map(|c| c.ctx_limit).filter(|&l| l > size && l > last).unwrap_or(0);
-        crate::server::start_llm_with(app, &m, min).await.map_err(|e| anyhow!("The model could not be loaded: {e}"))?;
-    } else {
-        emit(app, chat_id, "notice", json!({"key": "waitingForModel"}));
-        for _ in 0..2400 {
-            if state.llm_url().is_some() || !loading() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    }
+    let last = state.settings.read().last_model.clone().filter(|m| state.paths.models.join(m).exists());
+    let m = last.ok_or_else(|| anyhow!("No model is loaded yet. Open Models and load one."))?;
+    emit(app, chat_id, "notice", json!({"key": "reloading"}));
+    // (a chat limit above the engine's size and the last window is asked for right away)
+    let (size, last) = { let s = state.settings.read(); (s.ctx_size, s.last_n_ctx) };
+    let min = chat.as_ref().map(|c| c.ctx_limit).filter(|&l| l > size && l > last).unwrap_or(0);
+    crate::server::start_llm_with(app, &m, min).await.map_err(|e| anyhow!("The model could not be loaded: {e}"))?;
     if state.llm_url().is_none() {
         return Err(anyhow!("The model did not load: {}", state.info.read().message));
     }
     Ok(())
+}
+
+fn loading(state: &AppState) -> bool {
+    matches!(state.info.read().state.as_str(), "starting" | "runtime")
 }
 
 /// Stores one user message (attachments, project retrieval, research flag) and shows it; names a new chat
@@ -490,7 +506,7 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
                 drop(g);
                 return report(&app, &opts.chat_id, Err(anyhow!("This chat is still answering. Wait for the reply or stop it first.")));
             }
-            state.queued.lock().entry(opts.chat_id.clone()).or_default().push(Queued { text: opts.text.clone(), attachments: opts.attachments.clone() });
+            state.queued.lock().entry(opts.chat_id.clone()).or_default().push(Queued { text: opts.text.clone(), think: opts.think, web: opts.web, attachments: opts.attachments.clone() });
             drop(g);
             emit_queue(&app, &state, &opts.chat_id);
             return Ok(());
@@ -509,7 +525,12 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
     let result = loop {
         let turn = async {
             let research = first.as_ref().is_some_and(|o| o.research);
-            let (think, web) = first.as_ref().map(|o| (o.think, o.web)).unwrap_or((state.settings.read().thinking, false));
+            let (think, web) = first
+                .as_ref()
+                .map(|o| (o.think, o.web))
+                // (queued messages: the switches as they were when the last one was sent)
+                .or_else(|| state.queued.lock().get(&chat.id).and_then(|q| q.last()).map(|q| (q.think, q.web)))
+                .unwrap_or((state.settings.read().thinking, false));
             // the message (or the queued ones) first: it shows at once, also while the model loads
             let incoming = match first.take() {
                 Some(o) => {
@@ -521,13 +542,7 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
                     None
                 }
             };
-            ensure_model(&app, &state, &chat.id).await?;
-            // compress older turns first if the new message would not fit comfortably (0.8: the estimate can be
-            // ~10% low, and the reply needs room too)
-            let fresh = state.db.chat(&chat.id)?.unwrap_or(chat.clone());
-            if fresh.ctx_used as f32 > budget(&state, &fresh) as f32 * 0.8 {
-                let _ = compress(&app, &chat.id, &cancel).await;
-            }
+            ensure_model(&app, &state, &chat.id, &cancel).await?;
             match incoming {
                 Some((text, _)) if research => crate::research::run(&app, &chat.id, &text, think, &cancel).await?,
                 _ => run_turn(&app, &chat.id, project.as_ref(), think, web, &cancel).await?,
@@ -536,19 +551,28 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
         }
         .await;
         if let Err(e) = &turn {
-            emit(&app, &chat.id, "error", json!({"error": e.to_string()}));
+            // the error stays in the chat (with a way to try again): a corner message alone was easy to miss, and
+            // the turn then looked as if it had just stopped
+            state.log(format!("[chat] the reply failed: {e}"));
+            match state.db.add_message(&chat.id, "event", "", "", &json!({"kind": "error", "error": e.to_string()})) {
+                Ok(m) => emit(&app, &chat.id, "message", json!({"message": m})),
+                Err(_) => emit(&app, &chat.id, "error", json!({"error": e.to_string()})),
+            }
         }
-        // follow-ups: title + compression (only if not cancelled)
-        if !cancel.load(Ordering::Relaxed) {
+        // follow-ups: title + compression (only after a reply that worked, with the model still there)
+        if !cancel.load(Ordering::Relaxed) && turn.is_ok() && state.llm_url().is_some() {
             if let Ok(Some(c)) = state.db.chat(&chat.id) {
                 let provisional = state.provisional_titles.lock().remove(&chat.id);
                 if provisional || DEFAULT_TITLES.contains(&c.title.as_str()) {
                     let _ = make_title(&app, &c).await;
                 }
-                let c = state.db.chat(&chat.id)?.unwrap_or(c);
+                // (no `?` here: leaving early would keep the chat marked busy for good)
+                let c = state.db.chat(&chat.id).ok().flatten().unwrap_or(c);
                 let compress_at = state.settings.read().compress_at;
                 if c.ctx_used as f32 > budget(&state, &c) as f32 * compress_at {
-                    let _ = compress(&app, &chat.id, &cancel).await;
+                    if let Err(e) = compress(&app, &chat.id, &cancel, false, None).await {
+                        state.log(format!("[chat] compressing failed: {e}"));
+                    }
                 }
             }
         }
@@ -617,6 +641,18 @@ pub fn quick_title(text: &str) -> Option<String> {
     Some(t)
 }
 
+/// Deletes a message and everything after it. A summary made inside a deleted turn goes too, and what it stood
+/// for from before that turn counts again.
+pub fn truncate(state: &AppState, chat_id: &str, seq: i64) -> Result<()> {
+    let first = state.db.messages(chat_id)?.into_iter().find(|m| m.seq >= seq && m.role == "event" && m.meta["prev_summary"].is_string());
+    state.db.truncate_from(chat_id, seq)?;
+    if let Some(m) = first {
+        state.db.set_summary(chat_id, m.meta["prev_summary"].as_str().unwrap_or(""))?;
+        state.db.uncompress_from(chat_id, m.meta["from_seq"].as_i64().unwrap_or(i64::MAX))?;
+    }
+    Ok(())
+}
+
 pub async fn regenerate(app: AppHandle, chat_id: String, think: bool, web: bool) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let prepared = (|| {
@@ -629,7 +665,7 @@ pub async fn regenerate(app: AppHandle, chat_id: String, think: bool, web: bool)
         let research = last_user.meta["research"].as_bool().unwrap_or(false);
         let text = last_user.content.clone();
         let keep = last_user.meta.clone();
-        state.db.truncate_from(&chat_id, last_user.seq)?;
+        truncate(&state, &chat_id, last_user.seq)?;
         Ok((text, research, keep))
     })();
     let (text, research, keep) = report(&app, &chat_id, prepared)?;
@@ -652,6 +688,7 @@ pub async fn stream_assistant(
     let mut pend_c = String::new();
     let mut pend_r = String::new();
     let mut last_flush = Instant::now();
+    let (mut think_from, mut think_to): (Option<Instant>, Option<Instant>) = (None, None);
     // the UI gets deltas; the snapshot (`state.live`) gets the same text, for a chat opened mid-reply
     let flush = |c: &str, r: &str| {
         if let Some(l) = state.live.lock().get_mut(chat_id) {
@@ -661,6 +698,15 @@ pub async fn stream_assistant(
         emit(app, chat_id, "delta", json!({"temp_id": temp_id, "content": c, "reasoning": r}));
     };
     let r = llm::stream_chat(&state, body, cancel, |d| {
+        match &d {
+            Delta::Reasoning(_) => {
+                think_from.get_or_insert_with(Instant::now);
+            }
+            Delta::Content(_) | Delta::Tool { .. } if think_from.is_some() => {
+                think_to.get_or_insert_with(Instant::now);
+            }
+            _ => {}
+        }
         match d {
             Delta::Content(s) => pend_c.push_str(s),
             Delta::Reasoning(s) => pend_r.push_str(s),
@@ -701,7 +747,8 @@ pub async fn stream_assistant(
         "cached_tokens": r.cached_tokens,
         "prompt_tps": r.prompt_tps,
         "prompt_evaluated": r.prompt_evaluated,
-        "ctx": r.prompt_tokens + r.completion_tokens,
+        "ctx": r.prompt_tokens + kept_tokens(&r),
+        "think_s": think_from.map(|a| think_to.unwrap_or_else(Instant::now).duration_since(a).as_secs().max(1)),
         "model": model,
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "cancelled": r.cancelled,
@@ -714,14 +761,14 @@ pub async fn stream_assistant(
     }
     let msg = state.db.add_message(chat_id, "assistant", &r.content, &r.reasoning, &meta)?;
     if r.prompt_tokens > 0 {
-        state.db.set_chat_ctx(chat_id, r.prompt_tokens + r.completion_tokens)?;
+        state.db.set_chat_ctx(chat_id, r.prompt_tokens + kept_tokens(&r))?;
     }
     if r.completion_tokens > 8 && !model.is_empty() {
         let _ = state.db.add_stat(&model, r.tps, r.completion_tokens);
     }
     let chat = state.db.chat(chat_id)?;
     let b = chat.as_ref().map(|c| budget(&state, c)).unwrap_or(0);
-    emit(app, chat_id, "assistant_done", json!({"temp_id": temp_id, "message": msg, "ctx_used": r.prompt_tokens + r.completion_tokens, "ctx_budget": b}));
+    emit(app, chat_id, "assistant_done", json!({"temp_id": temp_id, "message": msg, "ctx_used": if r.prompt_tokens > 0 { Some(r.prompt_tokens + kept_tokens(&r)) } else { None }, "ctx_budget": b}));
     Ok((msg, r))
 }
 
@@ -751,10 +798,50 @@ fn est_tokens(chars: usize) -> u32 {
     (chars as f32 / 3.0).ceil() as u32
 }
 
+/// The tokens of a reply that later prompts carry: its text and tool calls. The thinking is never sent again, so
+/// counting it made the chat look full (and compressed it) long before it was.
+fn kept_tokens(r: &StreamResult) -> u32 {
+    let kept = r.content.len() + r.tool_calls.iter().map(|t| t.name.len() + t.arguments.len()).sum::<usize>();
+    let all = kept + r.reasoning.len();
+    if all == 0 { 0 } else { (r.completion_tokens as f64 * kept as f64 / all as f64).ceil() as u32 }
+}
+
+/// Characters per token in this chat, measured by the server on its last request (3.0 until there is one).
+fn chars_per_token(state: &AppState, chat_id: &str) -> f32 {
+    let msgs = state.db.messages(chat_id).unwrap_or_default();
+    msgs.iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .find_map(|m| Some((m.meta["prompt_chars"].as_f64()?, m.meta["prompt_tokens"].as_f64().filter(|t| *t > 200.0)?)))
+        .map(|(c, t)| ((c / t) as f32 * 0.97).clamp(2.0, 4.5))
+        .unwrap_or(3.0)
+}
+
+/// Characters of a request: messages (an image counts as ~1000 tokens) + tool definitions.
+fn prompt_chars(messages: &[Value], defs: &[Value]) -> Result<usize> {
+    Ok(llm::without_images(&serde_json::to_string(messages)?).len() + serde_json::to_string(defs)?.len())
+}
+
+/// Tokens always left for the reply; with less, a reply is mostly cut off.
+const MIN_REPLY: u32 = 1024;
+
+/// Room kept free for the next reply (thinking included): a quarter of the window, at most ~10k.
+fn reply_reserve(budget: u32) -> u32 {
+    (budget / 4).clamp(MIN_REPLY.min(budget / 2), 10_240)
+}
+
+/// (`max_tokens`, thinking tokens) for a request whose prompt takes `prompt` tokens. Thinking gets a part of the
+/// room that is really there: with a fixed 8192 it alone could fill an 8k window, which was then compressed, filled
+/// again, and so on without ever answering.
+fn reply_limits(budget: u32, prompt: u32) -> (u32, u32) {
+    let out = budget.saturating_sub(prompt).max(MIN_REPLY);
+    (out, (out * 3 / 5).min(8192))
+}
+
 /// Estimated prompt size of the next request (messages + tool definitions).
 fn prompt_estimate(state: &AppState, chat: &Chat, project: Option<&Project>, web: bool, defs: &[Value]) -> Result<u32> {
     let msgs = build_messages(state, chat, project, web)?;
-    Ok(est_tokens(llm::without_images(&serde_json::to_string(&msgs)?).len() + serde_json::to_string(defs)?.len()))
+    Ok((prompt_chars(&msgs, defs)? as f32 / chars_per_token(state, &chat.id)).ceil() as u32)
 }
 
 /// Keeps long tool sessions inside the window. Compression only summarises *earlier* turns, so a
@@ -802,6 +889,55 @@ fn fit_context(state: &AppState, chat_id: &str, project: Option<&Project>, web: 
     Ok(est)
 }
 
+/// Makes the next request fit with room for its reply, and returns its estimated prompt size. Old tool results go
+/// first (free and instant), then a summary, also of the finished steps of the running turn. `floor` is what the
+/// last summary of this turn got it down to: another one waits until the prompt has really grown again.
+async fn make_room(app: &AppHandle, chat_id: &str, project: Option<&Project>, web: bool, defs: &[Value], cancel: &AtomicBool, floor: &mut u32) -> Result<u32> {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let get = || state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"));
+    let chat = get()?;
+    let b = budget(&state, &chat);
+    let limit = b - reply_reserve(b);
+    let high = limit as f32 / b as f32;
+    let mut est = fit_context(&state, chat_id, project, web, defs, (high, 0.5, 4))?;
+    if est > limit && est as f32 > *floor as f32 * 1.15 && !cancel.load(Ordering::Relaxed) {
+        match compress(app, chat_id, cancel, true, Some(est)).await {
+            Ok(_) => {}
+            Err(e) => state.log(format!("[chat] compressing failed: {e}")),
+        }
+        est = prompt_estimate(&state, &get()?, project, web, defs)?;
+        if est > limit {
+            est = fit_context(&state, chat_id, project, web, defs, (high, 0.5, 1))?;
+        }
+        *floor = est;
+        state.log(format!("[chat] made room: ~{est} of {b} tokens"));
+    }
+    Ok(est)
+}
+
+/// The next request of a turn: the conversation, the tools, and how much the reply may take.
+fn request(state: &AppState, chat_id: &str, project: Option<&Project>, web: bool, defs: &[Value], think: bool, est: u32) -> Result<Value> {
+    let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
+    let mut body = gen_params_for(state, &chat, think);
+    let (out, thinking) = reply_limits(budget(state, &chat), est);
+    body["max_tokens"] = json!(out);
+    if think {
+        body["thinking_budget_tokens"] = json!(thinking);
+    }
+    body["messages"] = json!(build_messages(state, &chat, project, web)?);
+    if !defs.is_empty() {
+        body["tools"] = json!(defs);
+    }
+    Ok(body)
+}
+
+/// What `chars_per_token` measures by: the size of the request, kept with the reply.
+fn sized(body: &Value) -> Value {
+    let empty = vec![];
+    let n = prompt_chars(body["messages"].as_array().unwrap_or(&empty), body["tools"].as_array().unwrap_or(&empty)).unwrap_or(0);
+    json!({"prompt_chars": n})
+}
+
 /// Cuts a tool result down to `max_tokens`, keeping the start and the end, and tells the model how
 /// to get the rest instead of overflowing the window.
 fn clip_tool_output(content: &str, max_tokens: u32) -> String {
@@ -844,27 +980,25 @@ so the user can ask you to continue.]";
 /// again (at most `MAX_ROUNDS`). Mid-loop it keeps long tool sessions inside the window. A turn always
 /// ends with an answer: when the rounds run out, a last round without tools makes the model reply
 /// (before, the loop just stopped after the last tool result - the user saw reasoning and no answer).
-async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, think: bool, web: bool, cancel: &AtomicBool) -> Result<()> {
+async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, mut think: bool, web: bool, cancel: &AtomicBool) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let mut defs = tools::definitions(project.is_some(), web);
     defs.extend(crate::mcp::definitions(app).await);
     let ctx = ToolCtx { app, project, chat_id, cancel, web };
     let mut answered = false;
     let mut image_done = false;
+    let mut floor = 0;
     for round in 0..MAX_ROUNDS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // what the user sent while the model was working reaches it now, between steps (like Claude)
         if round > 0 {
             take_queued(app, &state, chat_id, project).await?;
         }
-        let _ = fit_context(&state, chat_id, project, web, &defs, (0.72, 0.5, 4))?;
-        let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
-        let messages = build_messages(&state, &chat, project, web)?;
-        let mut body = gen_params_for(&state, &chat, think);
-        body["messages"] = json!(messages);
-        if !defs.is_empty() {
-            body["tools"] = json!(defs);
-        }
-        let (_msg, r) = match stream_assistant(app, chat_id, body.clone(), cancel, json!({})).await {
+        let est = make_room(app, chat_id, project, web, &defs, cancel, &mut floor).await?;
+        let mut body = request(&state, chat_id, project, web, &defs, think, est)?;
+        let (_msg, r) = match stream_assistant(app, chat_id, body.clone(), cancel, sized(&body)).await {
             Ok(x) => x,
             // stopped (Stop, unload, model switch, quit): the server may be gone already, so the request
             // fails before it sees the stop - that's the stop, not a crash to recover from
@@ -877,10 +1011,13 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
                 // turns too (long conversations overflow without any tool output), and try once more
                 state.log(format!("context overflow, shrinking the prompt and retrying: {e}"));
                 fit_context(&state, chat_id, project, web, &defs, (0.0, 0.3, 1))?;
-                compress(app, chat_id, cancel).await?;
+                compress(app, chat_id, cancel, true, None).await?;
                 let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
-                body["messages"] = json!(build_messages(&state, &chat, project, web)?);
-                stream_assistant(app, chat_id, body, cancel, json!({})).await.map_err(|e| {
+                let est = prompt_estimate(&state, &chat, project, web, &defs)?;
+                floor = est;
+                body = request(&state, chat_id, project, web, &defs, think, est)?;
+                let size = sized(&body);
+                stream_assistant(app, chat_id, body, cancel, size).await.map_err(|e| {
                     if is_context_overflow(&e) {
                         anyhow!("This turn no longer fits in the model's context window. Start a new chat, raise the context size in Settings, or ask for a smaller part (a folder) to be reviewed with audit_code.")
                     } else {
@@ -893,12 +1030,19 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
                 state.log(format!("lost the connection to llama-server: {e}"));
                 emit(app, chat_id, "notice", json!({"key": "serverRestarting"}));
                 crate::server::recover(app).await.map_err(|re| anyhow!("The model server stopped and could not be restarted: {re}"))?;
-                stream_assistant(app, chat_id, body, cancel, json!({}))
+                let size = sized(&body);
+                stream_assistant(app, chat_id, body, cancel, size)
                     .await
                     .map_err(|e2| if llm::is_connection_error(&e2) { anyhow!("The model server stopped again while answering. Its last output is in LumenData\\logs\\lumen.log (Settings → Server logs). Try a smaller request, a smaller context size, or another model.") } else { e2 })?
             }
             Err(e) => return Err(e),
         };
+        // the thinking took all the room and nothing came out: once more, straight to the point
+        if !r.cancelled && think && r.tool_calls.is_empty() && r.content.trim().is_empty() {
+            state.log(format!("[chat] the reply ended while thinking ({}): trying again without thinking", r.finish_reason));
+            think = false;
+            continue;
+        }
         if r.cancelled || r.tool_calls.is_empty() {
             // (a reply with reasoning but no text and no tool calls is no answer either)
             answered = r.cancelled || !r.content.trim().is_empty();
@@ -907,7 +1051,7 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
         let left = MAX_ROUNDS - round - 1;
         // room left for this round's results, shared between the calls
         let b = budget(&state, &state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?);
-        let mut used = (r.prompt_tokens + r.completion_tokens).max(1);
+        let mut used = (r.prompt_tokens + kept_tokens(&r)).max(1);
         let n_calls = r.tool_calls.len() as u32;
         for (i, tc) in r.tool_calls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -917,9 +1061,9 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
             state.live.lock().insert(chat_id.to_string(), LiveReply { tool: Some(running.clone()), ..Default::default() });
             emit(app, chat_id, "tool_start", running);
             let out = tools::run(&ctx, &tc.id, &tc.name, &tc.arguments).await;
-            let free = (b as f32 * 0.8) as u32;
+            let free = b - reply_reserve(b);
             let share = free.saturating_sub(used) / (n_calls - i as u32).max(1);
-            let mut content = clip_tool_output(&out.content, share.clamp(1500, 16_000));
+            let mut content = clip_tool_output(&out.content, share.clamp((b / 8).min(1500), 16_000));
             if left == WRAP_UP_AT && i + 1 == r.tool_calls.len() {
                 content.push_str(&rounds_left_note(left));
             }
@@ -942,24 +1086,19 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, thi
             answered = true;
             break;
         }
-        // compress mid-loop if long tool sessions approach the limit
-        let c = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
-        if c.ctx_used as f32 > budget(&state, &c) as f32 * 0.88 {
-            compress(app, chat_id, cancel).await?;
-        }
     }
     if !answered && !cancel.load(Ordering::Relaxed) {
         state.log(format!("[lumen] the turn ended without an answer (all {MAX_ROUNDS} rounds used, or no text): asking for it without tools"));
         emit(app, chat_id, "notice", json!({"key": "answerNow"}));
-        let _ = fit_context(&state, chat_id, project, web, &defs, (0.72, 0.5, 4))?;
-        let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat deleted"))?;
-        let mut body = gen_params_for(&state, &chat, think);
-        body["messages"] = json!(final_round_messages(build_messages(&state, &chat, project, web)?));
+        let est = make_room(app, chat_id, project, web, &defs, cancel, &mut floor).await?;
+        // (without thinking: what is wanted now is the answer)
+        let mut body = request(&state, chat_id, project, web, &defs, false, est)?;
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        body["messages"] = json!(final_round_messages(messages));
         // the same tool list keeps the prompt prefix (and llama-server's cache) of the earlier rounds;
         // tool_choice "none" plus the note ask for text. (llama-server still parses a tool call the model
         // writes anyway, so the result is checked below.)
         if !defs.is_empty() {
-            body["tools"] = json!(defs);
             body["tool_choice"] = json!("none");
         }
         let (_msg, r) = stream_assistant(app, chat_id, body, cancel, json!({"forced_answer": true})).await?;
@@ -1008,6 +1147,11 @@ fn render_for_summary(m: &Message) -> String {
         "user" => format!("USER: {}", m.content),
         "assistant" => {
             let mut s = format!("ASSISTANT: {}", m.content);
+            // (a step of a long turn often has no text at all: what it worked out is at the end of its thinking)
+            if m.content.trim().is_empty() && !m.reasoning.trim().is_empty() {
+                let r = m.reasoning.trim();
+                s.push_str(&format!("(thought) …{}", &r[r.ceil_char_boundary(r.len().saturating_sub(700))..]));
+            }
             if let Some(tc) = m.meta["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 let names: Vec<String> = tc
                     .iter()
@@ -1017,31 +1161,78 @@ fn render_for_summary(m: &Message) -> String {
             }
             s
         }
-        "tool" => format!("TOOL RESULT ({}): {}", m.meta["name"].as_str().unwrap_or(""), m.content.chars().take(1500).collect::<String>()),
+        "tool" => format!("TOOL RESULT ({}): {}", m.meta["name"].as_str().unwrap_or(""), m.meta["full"].as_str().unwrap_or(&m.content).chars().take(1500).collect::<String>()),
         _ => String::new(),
     }
 }
 
-/// Summarise everything except the latest turn(s) into the chat summary. Shown in the chat as a progress card.
-pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool) -> Result<()> {
+/// What a compression would replace by a summary.
+#[derive(Debug, PartialEq)]
+struct Cut {
+    /// everything before this message…
+    upto: i64,
+    /// …except the running turn's question, which always stays word for word
+    keep: Option<i64>,
+    tokens: u32,
+}
+
+/// Tokens a stored message takes in the prompt (roughly).
+fn message_tokens(m: &Message) -> u32 {
+    let calls = if m.role == "assistant" { m.meta["tool_calls"].as_array().filter(|a| !a.is_empty()).map(|a| json!(a).to_string().len()).unwrap_or(0) } else { 0 };
+    let images = m.meta["images"].as_array().map(Vec::len).unwrap_or(0) * 3600;
+    (((m.meta["prompt_content"].as_str().unwrap_or(&m.content).chars().count() + calls + images) as f32) / 3.6).ceil() as u32
+}
+
+/// How many tokens of the newest messages stay word for word: half of what the window has left beside the fixed part
+/// (instructions, tools, file list: `before` less the messages), at most 30% of it. In an 8k window that fixed part
+/// can take 5k; a flat 30% then left the prompt over the limit and nothing was compressed.
+fn tail_room(b: u32, before: u32, messages: u32) -> u32 {
+    let fixed = before.saturating_sub(messages);
+    ((b - reply_reserve(b)).saturating_sub(fixed) / 2).min(b * 3 / 10)
+}
+
+/// Where to cut so that at most `tail` tokens stay word for word (or as little as possible). Cuts fall before a
+/// question, or `inside` the running turn before one of its steps: a long turn holds nearly everything itself, and
+/// summarising only the turns before it freed next to nothing. Tool calls stay with their results. None when it
+/// would free less than `min_gain`.
+fn plan_cut(live: &[&Message], tail: u32, inside: bool, min_gain: u32) -> Option<Cut> {
+    let last_user = live.iter().rposition(|m| m.role == "user")?;
+    let sizes: Vec<u32> = live.iter().map(|m| message_tokens(m)).collect();
+    if sizes.iter().sum::<u32>() <= tail {
+        return None; // (it is all within what stays anyway)
+    }
+    let mut best = None;
+    for i in (1..live.len()).rev() {
+        let step = i > last_user;
+        let ok = if step { inside && live[i].role == "assistant" && i >= last_user + 2 } else { live[i].role == "user" };
+        if !ok {
+            continue;
+        }
+        let kept: u32 = sizes[i..].iter().sum::<u32>() + if step { sizes[last_user] } else { 0 };
+        if best.is_some() && kept > tail {
+            break;
+        }
+        best = Some((i, step));
+    }
+    let (i, step) = best?;
+    let tokens = sizes[..i].iter().sum::<u32>() - if step { sizes[last_user] } else { 0 };
+    (tokens >= min_gain).then(|| Cut { upto: live[i].seq, keep: step.then(|| live[last_user].seq), tokens })
+}
+
+/// Replaces the older part of the chat by a summary; shown in the chat as a progress card. `inside`: also the
+/// finished steps of the running turn. `before`: the prompt size now, when it is known better than from the last
+/// reply. Returns whether anything was compressed (false: too little to gain).
+pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool, inside: bool, before: Option<u32>) -> Result<bool> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let chat = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat not found"))?;
     let all = state.db.messages(chat_id)?;
     let live: Vec<&Message> = all.iter().filter(|m| !m.compressed && m.role != "event").collect();
-    let user_seqs: Vec<i64> = live.iter().filter(|m| m.role == "user").map(|m| m.seq).collect();
-    if user_seqs.len() < 2 {
-        return Ok(()); // nothing older than the current turn
-    }
     let b = budget(&state, &chat);
-    // keep the last two turns when they are small, otherwise just the last one
-    let last2 = user_seqs[user_seqs.len().saturating_sub(2)];
-    let tail_tokens: u32 = live.iter().filter(|m| m.seq >= last2).map(|m| llm::estimate_tokens(&m.content)).sum();
-    let keep_from = if user_seqs.len() >= 3 && tail_tokens < b / 3 { last2 } else { *user_seqs.last().unwrap() };
-    let old: Vec<&&Message> = live.iter().filter(|m| m.seq < keep_from).collect();
-    if old.is_empty() {
-        return Ok(());
-    }
-    let before = chat.ctx_used.max(1);
+    // the summary's size follows the window: 1400 tokens of it in an 8k window would eat most of the gain
+    let target = (b / 10).clamp(400, 1600);
+    let before = before.unwrap_or(chat.ctx_used).max(1);
+    let Some(cut) = plan_cut(&live, tail_room(b, before, live.iter().map(|m| message_tokens(m)).sum()), inside, target * 3 / 2) else { return Ok(false) };
+    let old: Vec<&&Message> = live.iter().filter(|m| m.seq < cut.upto && Some(m.seq) != cut.keep).collect();
     let ev = state.db.add_message(chat_id, "event", "", "", &json!({"kind": "compress", "state": "running", "before": before, "count": old.len()}))?;
     emit(app, chat_id, "message", json!({"message": ev}));
 
@@ -1059,7 +1250,7 @@ pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool) -> Re
         p.push_str("\n\n");
     }
     let mut summary = chat.summary.clone();
-    let target = 1400u32;
+    let system = format!("{}\n\nKeep the whole summary under {} words.", prompts::COMPRESS, target * 6 / 10);
     let n_parts = parts.len();
     for (pi, part) in parts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1075,8 +1266,8 @@ pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool) -> Re
         input.push_str(part);
         input.push_str("</conversation>");
         let body = json!({
-            "messages": [{"role": "system", "content": prompts::COMPRESS}, {"role": "user", "content": input}],
-            "max_tokens": 2600,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": input}],
+            "max_tokens": target * 3 / 2,
             "temperature": 0.2,
             "chat_template_kwargs": {"enable_thinking": false},
         });
@@ -1107,21 +1298,23 @@ pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool) -> Re
         let meta = json!({"kind": "compress", "state": "cancelled"});
         state.db.update_message(&ev.id, "", "", &meta)?;
         emit(app, chat_id, "message_update", json!({"message": {"id": ev.id, "meta": meta}}));
-        return Ok(());
+        return Ok(false);
     }
     state.db.set_summary(chat_id, &summary)?;
-    state.db.mark_compressed(chat_id, keep_from)?;
-    // estimate the new prompt size
-    let chat2 = state.db.chat(chat_id)?.ok_or_else(|| anyhow!("chat not found"))?;
-    let project = state.db.chat_project(&chat2)?;
-    let msgs = build_messages(&state, &chat2, project.as_ref(), false)?;
-    let after = llm::estimate_tokens(&serde_json::to_string(&msgs)?);
+    state.db.mark_compressed(chat_id, cut.upto, cut.keep)?;
+    // the measured size less what went, plus the new summary (system prompt and tools are in `before`)
+    let after = (before.saturating_sub(cut.tokens + llm::estimate_tokens(&chat.summary)) + llm::estimate_tokens(&summary)).max(200);
     state.db.set_chat_ctx(chat_id, after)?;
-    let meta = json!({"kind": "compress", "state": "done", "before": before, "after": after, "count": old.len(), "summary": summary});
+    let mut meta = json!({"kind": "compress", "state": "done", "before": before, "after": after, "count": old.len(), "summary": summary});
+    if cut.keep.is_some() {
+        // made inside a turn: regenerating that turn takes the summary back (`truncate`)
+        meta["prev_summary"] = json!(chat.summary);
+        meta["from_seq"] = json!(old.first().map(|m| m.seq));
+    }
     state.db.update_message(&ev.id, "", "", &meta)?;
     emit(app, chat_id, "message_update", json!({"message": {"id": ev.id, "meta": meta}}));
-    emit(app, chat_id, "compressed", json!({"upto_seq": keep_from, "ctx_used": after, "ctx_budget": budget(&state, &chat2)}));
-    Ok(())
+    emit(app, chat_id, "compressed", json!({"upto_seq": cut.upto, "ctx_used": after, "ctx_budget": b}));
+    Ok(true)
 }
 
 /// The whole conversation (compressed messages included) as a Markdown document.
@@ -1164,10 +1357,28 @@ pub async fn compress_now(app: AppHandle, chat_id: String) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let cancel = register_cancel(&state, &chat_id)?;
     emit(&app, &chat_id, "busy", json!({"busy": true}));
-    let r = compress(&app, &chat_id, &cancel).await;
-    state.generations.lock().remove(&chat_id);
+    let r = async {
+        ensure_model(&app, &state, &chat_id, &cancel).await?;
+        compress(&app, &chat_id, &cancel, false, None).await
+    }
+    .await;
+    // (a message sent meanwhile was queued: it goes out now instead of waiting for nothing)
+    let waiting = {
+        let mut g = state.generations.lock();
+        g.remove(&chat_id);
+        state.queued.lock().remove(&chat_id).unwrap_or_default()
+    };
+    emit_queue(&app, &state, &chat_id);
     emit(&app, &chat_id, "busy", json!({"busy": false}));
-    r
+    if !cancel.load(Ordering::Relaxed) {
+        if let Ok(false) = r {
+            emit(&app, &chat_id, "info", json!({"text": "Nothing to compress yet: there is too little before the last question."}));
+        }
+        for q in waiting {
+            Box::pin(send(app.clone(), SendOpts { chat_id: chat_id.clone(), text: q.text, think: q.think, web: q.web, research: false, attachments: q.attachments, keep: None })).await?;
+        }
+    }
+    r.map(|_| ())
 }
 
 #[cfg(test)]
@@ -1291,6 +1502,77 @@ mod tests {
         // the exact message reported from the field
         assert!(is_context_overflow(&anyhow!("llama-server 400 Bad Request: request (40678 tokens) exceeds the available context size (39680 tokens), try increasing it")));
         assert!(!is_context_overflow(&anyhow!("connection refused")));
+    }
+
+    /// The endless compressing: the thinking counted as context, had a budget as big as the window, and only the
+    /// turns before the running one were ever summarised.
+    #[test]
+    fn a_long_turn_compresses_for_real() {
+        // the thinking isn't sent again, so it isn't counted
+        let r = StreamResult { content: "x".repeat(100), reasoning: "y".repeat(900), completion_tokens: 1000, ..Default::default() };
+        assert_eq!(kept_tokens(&r), 100);
+        // the reply always gets room, the thinking only a part of it
+        for (b, prompt) in [(8192, 6144), (8192, 9000), (69376, 59136), (69376, 2000)] {
+            let (out, thinking) = reply_limits(b, prompt);
+            assert!(out >= MIN_REPLY && thinking < out && thinking <= 8192, "{b} {prompt}: {out} {thinking}");
+            assert!(reply_reserve(b) <= b / 4);
+        }
+
+        assert_eq!(tail_room(8192, 7300, 2400), 622); // mostly instructions: little can stay
+        assert_eq!(tail_room(69376, 60000, 55000), 20812);
+
+        let state = AppState::new().unwrap();
+        let chat = state.db.create_chat(None, "New chat").unwrap();
+        let add = |role: &str, text: &str, meta: Value| state.db.add_message(&chat.id, role, text, "", &meta).unwrap();
+        add("user", "Hi", json!({}));
+        add("assistant", "Hello", json!({}));
+        let q = add("user", "Check the whole project", json!({}));
+        let mut steps = vec![];
+        for i in 0..6 {
+            let id = format!("c{i}");
+            steps.push(add("assistant", "", json!({"tool_calls": [{"id": id, "name": "read_file", "arguments": "{}"}]})));
+            add("tool", &"fn x() {}\n".repeat(360), json!({"tool_call_id": id, "name": "read_file"})); // ~1000 tokens each
+        }
+        let msgs = state.db.messages(&chat.id).unwrap();
+        let live: Vec<&Message> = msgs.iter().collect();
+        // before: only "Hi / Hello" could go, which gains nothing, so nothing happens instead of a pointless summary
+        assert_eq!(plan_cut(&live, 2500, false, 600), None);
+        // now: the finished steps go, the question and the last two steps stay
+        let cut = plan_cut(&live, 2500, true, 600).unwrap();
+        assert_eq!((cut.upto, cut.keep), (steps[4].seq, Some(q.seq)));
+        assert!(cut.tokens > 4000, "{cut:?}");
+        // even with no room for a tail the last step stays
+        assert_eq!(plan_cut(&live, 0, true, 600).unwrap().upto, steps[5].seq);
+
+        state.db.set_summary(&chat.id, "Read four files.").unwrap();
+        state.db.mark_compressed(&chat.id, cut.upto, cut.keep).unwrap();
+        let c = state.db.chat(&chat.id).unwrap().unwrap();
+        let prompt = build_messages(&state, &c, None, false).unwrap();
+        let roles: Vec<&str> = prompt.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "tool"], "a valid history, question first");
+        assert_eq!(prompt[1]["content"], "Check the whole project");
+        // right after it there is nothing worth compressing again
+        let msgs = state.db.messages(&chat.id).unwrap();
+        let live: Vec<&Message> = msgs.iter().filter(|m| !m.compressed).collect();
+        assert_eq!(plan_cut(&live, 2500, true, 600), None);
+
+        // regenerating the turn takes the summary made inside it back
+        state.db.add_message(&chat.id, "event", "", "", &json!({"kind": "compress", "prev_summary": "", "from_seq": msgs[0].seq})).unwrap();
+        truncate(&state, &chat.id, q.seq).unwrap();
+        assert_eq!(state.db.chat(&chat.id).unwrap().unwrap().summary, "");
+        assert!(state.db.messages(&chat.id).unwrap().iter().all(|m| !m.compressed));
+        state.db.delete_chat(&chat.id).unwrap();
+    }
+
+    /// Estimates follow what the server measured for this chat.
+    #[test]
+    fn estimates_learn_from_the_last_reply() {
+        let state = AppState::new().unwrap();
+        let chat = state.db.create_chat(None, "New chat").unwrap();
+        assert_eq!(chars_per_token(&state, &chat.id), 3.0);
+        state.db.add_message(&chat.id, "assistant", "a", "", &json!({"prompt_chars": 40_000, "prompt_tokens": 10_000})).unwrap();
+        assert!((chars_per_token(&state, &chat.id) - 3.88).abs() < 0.01);
+        state.db.delete_chat(&chat.id).unwrap();
     }
 
     /// A single-turn audit that read many files: old tool results get stubbed until the prompt fits.

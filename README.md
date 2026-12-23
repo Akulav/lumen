@@ -79,6 +79,7 @@ Every release also has `lumen-X.Y.Z-SHA256SUMS.txt`, so you can check your downl
 - **You choose the install folder** once; Lumen, your models and chats live there.
 - **One-click updates** of Lumen and llama.cpp from GitHub, verified with SHA-256, into the same folder.
 - The engine stops with Lumen, even if Lumen crashes. Idle unload frees the VRAM.
+- **On your phone**: scan a QR code (Settings → Phone & API) and your chats open in the phone's browser over your Wi-Fi.
 - A native window drawn on the GPU (GPUI) with the system's own title bar: no browser engine inside.
 
 </td>
@@ -167,6 +168,7 @@ Closing the window ends Lumen and stops the engine. Starting Lumen while it alre
 - Updates install only files whose SHA-256 matches the release's checksums; the llama.cpp engine only when it
   matches the SHA-256 GitHub publishes for it, and models are checked against Hugging Face's SHA-256.
 - The local llama.cpp servers answer only to Lumen (a random key per run), so web pages can't use your model.
+- The local API and the phone page are off until you turn them on; from the network they always need the key.
 - MCP tools run only after you allow them; what they return never unlocks links for the model.
 
 <details>

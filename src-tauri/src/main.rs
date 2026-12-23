@@ -20,6 +20,7 @@ mod llm;
 mod macos;
 mod mcp;
 mod metrics;
+mod phone;
 mod models;
 mod prompts;
 mod rag;

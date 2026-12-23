@@ -19,7 +19,7 @@ pub const TABS: [(&str, &str, &str); 7] = [
     ("images", "image", "Images"),
     ("tools", "globe", "Web & tools"),
     ("projects", "folder", "Projects"),
-    ("api", "plug", "Local API"),
+    ("api", "plug", "Phone & API"),
     ("system", "gear", "System"),
 ];
 
@@ -178,6 +178,67 @@ impl Lumen {
         }
         self.api_line = commands::api_status(self.s());
         cx.notify();
+    }
+
+    /// Lumen in the phone's browser: one switch (it makes the key and opens the local API to the network), the
+    /// address and a QR code with the key in it.
+    fn render_phone_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        // (the server starts in the background: always its state now)
+        self.api_line = commands::api_status(self.s());
+        let s = &self.settings;
+        let on = s.api_enabled && s.api_lan && !s.api_key.is_empty();
+        let failed = self.api_line.strip_prefix("error: ").map(str::to_string).filter(|_| on);
+        let addr = crate::phone::lan_ip().filter(|_| on);
+        let qr = addr.as_ref().filter(|_| self.phone_qr).map(|ip| crate::phone::link(ip, s.api_port, &s.api_key));
+        let port = s.api_port;
+        widgets::card(t)
+            .child(widgets::section_title(t, "chat", "Lumen on your phone", "Your chats in the phone's browser, answered by this computer"))
+            .child(widgets::switch_row("phone-on", "Use Lumen from your phone", "For devices on your Wi-Fi, with a key. Windows may ask once to let Lumen through the firewall", on, t).on_click(cx.listener(move |me, _, _, cx| {
+                if on {
+                    me.settings.api_lan = false;
+                    me.phone_qr = false;
+                } else {
+                    if me.settings.api_key.is_empty() {
+                        me.settings.api_key = crate::state::new_id();
+                    }
+                    me.settings.api_enabled = true;
+                    me.settings.api_lan = true;
+                    me.phone_qr = true;
+                }
+                let key = me.settings.api_key.clone();
+                if let Some(f) = me.fields.get_mut("api_key") {
+                    f.set(key);
+                }
+                me.save_settings(cx);
+            })))
+            .when_some(failed, |d, e| d.child(div().w_full().text_size(px(12.5)).text_color(t.bad).child(e)))
+            .when(on && addr.is_none(), |d| d.child(div().w_full().text_size(px(12.5)).text_color(t.warn).child("This computer isn't on a network right now.")))
+            .when_some(addr, |d, ip| {
+                let copy = format!("http://{ip}:{port}");
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().px(px(12.)).py(px(8.)).rounded(px(9.)).bg(t.surface2).font_family(super::theme::MONO).text_size(px(13.)).child(copy.clone()))
+                        .child(widgets::icon_button("phone-copy", "copy", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Copy the address".into()], t.dark)).on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))))
+                        .child(widgets::button("phone-qr", if self.phone_qr { "Hide QR code" } else { "Show QR code" }, Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
+                            me.phone_qr = !me.phone_qr;
+                            cx.notify();
+                        }))),
+                )
+            })
+            .when_some(qr.and_then(|l| qr_code(&l)), |d, code| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(code)
+                        .child(div().w(px(230.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera. It signs the phone in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
+                )
+            })
     }
 
     fn save_fields(&mut self, cx: &mut Context<Self>) {
@@ -734,7 +795,7 @@ impl Lumen {
                     card.into_any_element(),
                 ]
             }
-            "api" => vec![widgets::card(t)
+            "api" => vec![self.render_phone_card(cx).into_any_element(), widgets::card(t)
                 .child(widgets::section_title(t, "plug", "Local API", "An OpenAI-compatible endpoint for other programs"))
                 .child(switch!("api-on", api_enabled, "Enable the local API", if self.api_line.is_empty() { "Off: other programs can't reach Lumen's model".to_string() } else { self.api_line.clone() }))
                 .child(switch!("api-lan", api_lan, "Allow other devices on the network", "Needs an API key; off: only this computer"))
@@ -763,7 +824,7 @@ impl Lumen {
                     .into_any_element(),
                 widgets::card(t)
                     .child(widgets::section_title(t, "compress", "Long chats", "Keeps a long chat inside the context window"))
-                    .child(field!("Compress older messages when the context is this full", choice!("compress", compress_at, vec![("0.6", "60%".to_string()), ("0.75", "75%".into()), ("0.85", "85%".into()), ("0.95", "95%".into())], fmt_f(s.compress_at))))
+                    .child(field!("Compress older messages when the context is this full", choice!("compress", compress_at, vec![("0.6", "60%".to_string()), ("0.72", "72%".into()), ("0.85", "85%".into()), ("0.95", "95%".into())], fmt_f(s.compress_at))))
                     .into_any_element(),
                 widgets::card(t)
                     .child(widgets::section_title(t, "edit", "Custom instructions", "Added to every chat"))
@@ -963,4 +1024,24 @@ fn fmt_f(x: f32) -> String {
     let s = format!("{x:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     s.to_string()
+}
+
+/// A QR code, dark on white in both themes (scanners expect that).
+fn qr_code(text: &str) -> Option<gpui::Div> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
+    let n = code.width();
+    let dark: Vec<bool> = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+    let cell = (200. / n as f32).floor().max(3.);
+    Some(div().flex_none().p(px(cell * 4.)).rounded(px(12.)).bg(gpui::rgb(0xffffff)).child(
+        gpui::canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                for (i, _) in dark.iter().enumerate().filter(|(_, d)| **d) {
+                    let at = gpui::point(b.origin.x + px((i % n) as f32 * cell), b.origin.y + px((i / n) as f32 * cell));
+                    window.paint_quad(gpui::fill(gpui::Bounds::new(at, gpui::size(px(cell), px(cell))), gpui::rgb(0x000000)));
+                }
+            },
+        )
+        .size(px(n as f32 * cell)),
+    ))
 }

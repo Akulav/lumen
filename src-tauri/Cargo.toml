@@ -1,7 +1,7 @@
 [package]
 name = "lumen"
 # keep in sync with package.json (scripts/bump-version.ps1 does it for you)
-version = "1.3.0"
+version = "1.4.0"
 description = "Lumen - hassle-free local AI"
 authors = ["Akulav"]
 edition = "2021"
@@ -43,6 +43,7 @@ base64 = "0.22"
 # llama.cpp ships .tar.gz builds for Linux and macOS (Windows: .zip)
 flate2 = "1"
 tar = "0.4"
+qrcode = { version = "0.15.0", default-features = false }
 
 # Linux / macOS: process memory and CPU for the engine panel, free memory for the prompt cache cap,
 # process groups and the parent-death signal for child servers

@@ -351,11 +351,17 @@ impl Db {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    pub fn mark_compressed(&self, chat_id: &str, upto_seq: i64) -> Result<()> {
+    /// Everything before `upto_seq` is covered by the summary now, except the message `keep`.
+    pub fn mark_compressed(&self, chat_id: &str, upto_seq: i64, keep: Option<i64>) -> Result<()> {
         self.0.lock().execute(
-            "UPDATE messages SET compressed=1 WHERE chat_id=?1 AND seq<?2 AND role!='event'",
-            params![chat_id, upto_seq],
+            "UPDATE messages SET compressed=1 WHERE chat_id=?1 AND seq<?2 AND seq!=?3 AND role!='event'",
+            params![chat_id, upto_seq, keep.unwrap_or(-1)],
         )?;
+        Ok(())
+    }
+
+    pub fn uncompress_from(&self, chat_id: &str, seq: i64) -> Result<()> {
+        self.0.lock().execute("UPDATE messages SET compressed=0 WHERE chat_id=?1 AND seq>=?2", params![chat_id, seq])?;
         Ok(())
     }
 

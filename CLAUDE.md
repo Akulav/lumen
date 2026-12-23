@@ -140,6 +140,7 @@ src-tauri/src/
                 icons), theme.rs (AutoNode tokens), projects.rs (sidebar projects, New project dialog, composer folder menu), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server
+  phone.rs      Lumen in a phone's browser (assets/phone.html): `/` + `/lumen/…` on the local API, always with the key
   imagegen.rs   image generation: SDXL catalog + LoRAs, stable-diffusion.cpp sd-server (downloaded per OS/backend),
                 prompt safety check, VRAM handoff with the chat model, job progress (`image_progress` chat events)
   imagesave.rs  where copies of generated images go (`save_to` / the chat's folder / settings.image_dir), file names
@@ -205,6 +206,12 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   Copies (`imagesave.rs`): outside the project only a folder the user named in the chat (or the settings' one) is
   allowed, new files only; a copy that fails is a note, not an error.
   The GUI keeps the PNGs in `data/attachments` and draws `meta.display.kind == "image"` tool messages full width.
+- Context room (`chat.rs`): `make_room` before every request, `reply_limits` caps thinking per request
+  (`thinking_budget_tokens` wins over `--reasoning-budget`; checked with a real llama-server), `plan_cut` / `tail_room`
+  decide what a compression keeps. Never let thinking be as big as the window: that was the endless compression loop.
+- A failed turn is an `event` message `{"kind":"error"}`; show errors through `server::brief` (no log lines).
+- Images: `UPSCALER` (Real-ESRGAN anime 6B) + a second pass (`hires_params`), Lanczos when the upscaler is missing.
+- Phone (`phone.rs`): nothing under `/lumen/` without a key, no file contents or thinking, no approvals from the phone.
 - Local API (`api.rs`): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers.
 - Tool file access goes through `tools::resolve` (keeps paths inside the project folder) and `backup()` before writing.
 - llama-servers require `state.api_key` (`--api-key`): talk to them with `state.local` (sends the key), never `state.http`.
