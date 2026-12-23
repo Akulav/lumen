@@ -124,19 +124,24 @@ pub fn stem(prompt: &str) -> String {
 
 /// Writes `png` as `<stem>.png` in `dir` (made if missing), or `<stem>-2.png`…: never over another file.
 pub fn save(dir: &Path, stem: &str, png: &[u8]) -> Result<PathBuf> {
+    save_as(dir, stem, "png", png)
+}
+
+/// The same for any kind of file.
+pub fn save_as(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| anyhow!("{}: {e}", dir.display()))?;
     for i in 1..10_000 {
-        let path = dir.join(if i == 1 { format!("{stem}.png") } else { format!("{stem}-{i}.png") });
+        let path = dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{i}.{ext}") });
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
-                f.write_all(png)?;
+                f.write_all(data)?;
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(anyhow!("{}: {e}", path.display())),
         }
     }
-    Err(anyhow!("too many images called {stem} in {}", dir.display()))
+    Err(anyhow!("too many files called {stem} in {}", dir.display()))
 }
 
 #[cfg(test)]
@@ -193,5 +198,15 @@ mod tests {
         assert!(save(&d, "a-fox", b"2").unwrap().ends_with("a-fox-2.png"));
         assert_eq!(std::fs::read(d.join("a-fox.png")).unwrap(), b"1");
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn prompts_never_overwrite_a_file() {
+        let d = temp();
+        let a = save_as(&d, "fox", "txt", "a fox\nNegative prompt: blurry".as_bytes()).unwrap();
+        let b = save_as(&d, "fox", "txt", b"another").unwrap();
+        assert!(a.ends_with("fox.txt") && b.ends_with("fox-2.txt"));
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "a fox\nNegative prompt: blurry");
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

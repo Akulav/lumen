@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use crate::host::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::state::AppState;
 
@@ -64,13 +64,38 @@ pub fn restart(app: &AppHandle) {
             })
         };
         loop {
-            let Ok((sock, peer)) = listener.accept().await else {
+            let Ok((mut sock, peer)) = listener.accept().await else {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await; // (don't spin when out of sockets)
                 continue;
             };
             let (state, upstream, key, app) = (state.clone(), upstream.clone(), key.clone(), app.clone());
             tokio::spawn(async move {
-                if let Err(e) = handle(sock, &key, &state.local, upstream, || models_list(&state), || state.touch(), |m, p, b| crate::phone::route(&app, m, p, b)).await {
+                let (models, touch) = (|| models_list(&state), || state.touch());
+                let phone = |m: &str, p: &str, b: &[u8]| crate::phone::route(&app, m, p, b);
+                // http and https on the same port: a TLS connection starts with byte 22
+                let mut first = [0u8; 1];
+                let wait = std::time::Duration::from_secs(20);
+                if !matches!(tokio::time::timeout(wait, sock.peek(&mut first)).await, Ok(Ok(1))) {
+                    return;
+                }
+                let done = if first[0] == 22 {
+                    let tls = sock.local_addr().map_err(anyhow::Error::from).and_then(|a| crate::phone::tls(&state.paths.data, a.ip()));
+                    match tls {
+                        // (a phone that refuses the certificate hangs up here, that is no error of ours)
+                        Ok(tls) => match tokio::time::timeout(wait, tls.accept(sock)).await {
+                            Ok(Ok(mut sock)) => {
+                                let done = handle(&mut sock, &key, &state.local, upstream, models, touch, phone).await;
+                                let _ = sock.shutdown().await;
+                                done
+                            }
+                            _ => return,
+                        },
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    handle(&mut sock, &key, &state.local, upstream, models, touch, phone).await
+                };
+                if let Err(e) = done {
                     state.log(format!("[api] {peer}: {e}"));
                 }
             });
@@ -108,6 +133,10 @@ fn models_list(state: &AppState) -> Value {
 
 type Upstream = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
 
+/// A plain or an encrypted connection.
+trait Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Socket for T {}
+
 struct Request {
     method: String,
     path: String,
@@ -116,7 +145,7 @@ struct Request {
 }
 
 /// Reads one request (headers + Content-Length body). Errors carry the HTTP status to answer with.
-async fn read_request(sock: &mut TcpStream) -> Result<Request, (u16, String)> {
+async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -179,14 +208,14 @@ fn reason(code: u16) -> &'static str {
     }
 }
 
-async fn reply_bytes(sock: &mut TcpStream, ctype: &str, headers: &str, body: &[u8]) -> std::io::Result<()> {
+async fn reply_bytes<S: Socket>(sock: &mut S, ctype: &str, headers: &str, body: &[u8]) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n", body.len());
     sock.write_all(head.as_bytes()).await?;
     sock.write_all(body).await?;
     sock.flush().await
 }
 
-async fn reply_json(sock: &mut TcpStream, code: u16, v: &Value) -> std::io::Result<()> {
+async fn reply_json<S: Socket>(sock: &mut S, code: u16, v: &Value) -> std::io::Result<()> {
     let body = v.to_string();
     let head = format!("HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reason(code), body.len());
     sock.write_all(head.as_bytes()).await?;
@@ -199,8 +228,8 @@ fn error_body(msg: &str, kind: &str) -> Value {
 }
 
 /// One connection, one request (answered with `Connection: close`).
-async fn handle(
-    mut sock: TcpStream,
+async fn handle<S: Socket>(
+    sock: &mut S,
     key: &str,
     client: &reqwest::Client,
     upstream: Upstream,
@@ -208,36 +237,36 @@ async fn handle(
     touch: impl Fn(),
     phone: impl Fn(&str, &str, &[u8]) -> crate::phone::Reply,
 ) -> Result<()> {
-    let req = match tokio::time::timeout(std::time::Duration::from_secs(60), read_request(&mut sock)).await {
+    let req = match tokio::time::timeout(std::time::Duration::from_secs(60), read_request(sock)).await {
         Ok(Ok(r)) => r,
-        Ok(Err((code, msg))) => return Ok(reply_json(&mut sock, code, &error_body(&msg, "invalid_request_error")).await?),
+        Ok(Err((code, msg))) => return Ok(reply_json(sock, code, &error_body(&msg, "invalid_request_error")).await?),
         Err(_) => return Ok(()),
     };
     // the phone page: only the page, without any data, so it needs no key
     if req.method == "GET" && req.path.is_empty() {
-        return Ok(reply_bytes(&mut sock, "text/html; charset=utf-8", crate::phone::PAGE_HEADERS, crate::phone::PAGE.as_bytes()).await?);
+        return Ok(reply_bytes(sock, "text/html; charset=utf-8", crate::phone::PAGE_HEADERS, crate::phone::PAGE.as_bytes()).await?);
     }
     if !key.is_empty() && req.auth.as_deref() != Some(&format!("Bearer {key}")) {
-        return Ok(reply_json(&mut sock, 401, &error_body("missing or wrong API key (Authorization: Bearer <key>)", "authentication_error")).await?);
+        return Ok(reply_json(sock, 401, &error_body("missing or wrong API key (Authorization: Bearer <key>)", "authentication_error")).await?);
     }
     if let Some(path) = req.path.strip_prefix("/lumen/") {
         if key.is_empty() {
-            return Ok(reply_json(&mut sock, 403, &error_body("set an API key in Lumen first", "authentication_error")).await?);
+            return Ok(reply_json(sock, 403, &error_body("set an API key in Lumen first", "authentication_error")).await?);
         }
         match phone(&req.method, path, &req.body) {
-            crate::phone::Reply::Json(code, v) => reply_json(&mut sock, code, &v).await?,
-            crate::phone::Reply::File(ctype, b) => reply_bytes(&mut sock, ctype, "Cache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n", &b).await?,
+            crate::phone::Reply::Json(code, v) => reply_json(sock, code, &v).await?,
+            crate::phone::Reply::File(ctype, b) => reply_bytes(sock, ctype, "Cache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n", &b).await?,
         }
         return Ok(());
     }
     let path = req.path.strip_prefix("/v1").unwrap_or(&req.path);
     match (req.method.as_str(), path) {
-        ("GET", "" | "/health") => Ok(reply_json(&mut sock, 200, &json!({"status": "ok", "server": "Lumen"})).await?),
-        ("GET", "/models") => Ok(reply_json(&mut sock, 200, &models()).await?),
+        ("GET", "" | "/health") => Ok(reply_json(sock, 200, &json!({"status": "ok", "server": "Lumen"})).await?),
+        ("GET", "/models") => Ok(reply_json(sock, 200, &models()).await?),
         ("POST", "/chat/completions" | "/completions" | "/embeddings") => {
             let base = match upstream().await {
                 Ok(b) => b,
-                Err(e) => return Ok(reply_json(&mut sock, 503, &error_body(&e.to_string(), "server_error")).await?),
+                Err(e) => return Ok(reply_json(sock, 503, &error_body(&e.to_string(), "server_error")).await?),
             };
             touch();
             let resp = client
@@ -248,7 +277,7 @@ async fn handle(
                 .await;
             let resp = match resp {
                 Ok(r) => r,
-                Err(e) => return Ok(reply_json(&mut sock, 503, &error_body(&format!("the model server did not answer: {e}"), "server_error")).await?),
+                Err(e) => return Ok(reply_json(sock, 503, &error_body(&format!("the model server did not answer: {e}"), "server_error")).await?),
             };
             let code = resp.status().as_u16();
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
@@ -272,8 +301,8 @@ async fn handle(
             touch();
             Ok(())
         }
-        (_, "/chat/completions" | "/completions" | "/embeddings" | "/models") => Ok(reply_json(&mut sock, 405, &error_body("method not allowed", "invalid_request_error")).await?),
-        _ => Ok(reply_json(&mut sock, 404, &error_body(&format!("unknown endpoint {}", req.path), "invalid_request_error")).await?),
+        (_, "/chat/completions" | "/completions" | "/embeddings" | "/models") => Ok(reply_json(sock, 405, &error_body("method not allowed", "invalid_request_error")).await?),
+        _ => Ok(reply_json(sock, 404, &error_body(&format!("unknown endpoint {}", req.path), "invalid_request_error")).await?),
     }
 }
 
@@ -320,7 +349,7 @@ mod tests {
             tokio::spawn(async move {
                 let mut n = 0;
                 loop {
-                    let (s, _) = l.accept().await.unwrap();
+                    let (mut s, _) = l.accept().await.unwrap();
                     n += 1;
                     // the last connection pretends no model can be loaded
                     let up: Upstream = if n < 6 {
@@ -334,7 +363,7 @@ mod tests {
                     };
                     let inner = inner.clone();
                     tokio::spawn(async move {
-                        handle(s, "secret", &inner, up, || json!({"object": "list", "data": [{"id": "m.gguf"}]}), || {}, |m, p, _| crate::phone::Reply::Json(200, json!([m, p]))).await.unwrap();
+                        handle(&mut s, "secret", &inner, up, || json!({"object": "list", "data": [{"id": "m.gguf"}]}), || {}, |m, p, _| crate::phone::Reply::Json(200, json!([m, p]))).await.unwrap();
                     });
                 }
             });

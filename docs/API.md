@@ -54,7 +54,7 @@ curl http://127.0.0.1:1235/v1/chat/completions -H "Content-Type: application/jso
 ### Lumen on a phone
 
 **Settings → Phone & API → Use Lumen from your phone** makes a key if there is none and turns on the API and its
-network access. The QR code holds `http://<this computer>:<port>/#key=<key>`: the part after `#` is never sent over the
+network access. The QR code holds `https://<this computer>:<port>/#key=<key>`: the part after `#` is never sent over the
 network, the page (`assets/phone.html`, served without a key because it holds no data) keeps it in the phone's browser.
 The page uses these paths, which **always** need the key, and which refuse everything (`403`) when no key is set:
 
@@ -68,7 +68,8 @@ The page uses these paths, which **always** need the key, and which refuse every
 | `GET` | `/lumen/images/{file}` | A picture from the chats, by plain file name |
 
 File contents, tool results and thinking text are left out; settings, files and allowing commands stay on the computer.
-The connection is plain HTTP, so use it on a network you trust; away from home, use a private network such as Tailscale.
+The port answers both HTTP and HTTPS. HTTPS uses a certificate Lumen makes itself, one per address, kept in
+`data/https/`: the phone warns about it the first time, because no authority signed it. Away from home, use a private network such as Tailscale.
 
 ## MCP servers
 

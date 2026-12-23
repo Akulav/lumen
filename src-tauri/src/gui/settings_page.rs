@@ -215,7 +215,7 @@ impl Lumen {
             .when_some(failed, |d, e| d.child(div().w_full().text_size(px(12.5)).text_color(t.bad).child(e)))
             .when(on && addr.is_none(), |d| d.child(div().w_full().text_size(px(12.5)).text_color(t.warn).child("This computer isn't on a network right now.")))
             .when_some(addr, |d, ip| {
-                let copy = format!("http://{ip}:{port}");
+                let copy = format!("https://{ip}:{port}");
                 d.child(
                     div()
                         .flex()
@@ -236,7 +236,7 @@ impl Lumen {
                         .items_center()
                         .gap(px(16.))
                         .child(code)
-                        .child(div().w(px(230.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera. It signs the phone in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
+                        .child(div().w(px(320.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera. It signs the phone in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text).child("The first time, the phone warns that the connection isn't private: it doesn't know the certificate this computer made. On an iPhone tap Show Details, then \"visit this website\"; on Android Advanced, then Proceed.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
                 )
             })
     }

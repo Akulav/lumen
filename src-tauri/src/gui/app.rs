@@ -108,6 +108,8 @@ pub struct Lumen {
     pub fresh: HashMap<String, Instant>,
     /// the streamed reply parsed once per change, not once per frame
     pub live_md: (usize, Arc<Vec<Block>>),
+    /// text selected in the conversation with the mouse
+    pub sel: super::select::Selection,
     /// the page or chat on screen and since when (a short fade on a change)
     pub shown: (Page, Option<String>, Instant),
     pub born: Instant,
@@ -211,6 +213,7 @@ impl Lumen {
             step_at: Instant::now(),
             fresh: HashMap::new(),
             live_md: (0, Arc::new(Vec::new())),
+            sel: Default::default(),
             shown: (Page::Chat, None, Instant::now()),
             born: Instant::now(),
             phone_qr: false,
@@ -372,6 +375,7 @@ impl Lumen {
         self.fresh.clear();
         self.live_md.0 = 0;
         self.chat_scroll.scroll_to_bottom();
+        self.follow = 3; // (its real height is known after the first frames)
         cx.notify();
     }
 
@@ -780,6 +784,10 @@ impl Lumen {
                     }
                 }
             }
+        }
+        // (nothing selected in a text field: Ctrl+C copies what is selected in the conversation)
+        if cmd && k.key == "c" && copy.is_none() && self.page == Page::Chat && self.new_project.is_none() {
+            copy = self.sel.selected();
         }
         if let Some(c) = copy {
             cx.write_to_clipboard(ClipboardItem::new_string(c));

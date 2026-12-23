@@ -7,6 +7,19 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+### Added
+
+- **Select text in the conversation** with the mouse and copy it with Ctrl+C: messages, answers, code, tables, thinking, tool results and errors, also across several messages. A double-click takes a word, a triple-click the paragraph, Shift+click extends the selection, and dragging past the edge scrolls.
+- **Image prompts to copy and save**: *prompts* under a picture shows the prompt and the negative prompt, each with a copy button. The copy button beside the picture takes both with the seed, size and model, and *Save the prompts as text…* writes a `.txt` named like each picture.
+
+### Fixed
+
+- **The phone page didn't open on iPhones** that only allow HTTPS. Lumen now serves it over HTTPS with a certificate it makes itself: scan the QR code again and accept the phone's warning once. This also encrypts the key and the chats on the network. Plain `http://` still works for programs that use the API.
+- A chat could open slightly above its end.
+- Opening the steps or prompts of a message made the page glide away from them.
+
 ## [1.4.0] - 2026-12-23
 
 ### Added

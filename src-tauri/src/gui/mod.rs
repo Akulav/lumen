@@ -8,6 +8,7 @@ pub mod fit;
 pub mod markdown;
 mod models_page;
 mod projects;
+mod select;
 mod settings_page;
 pub mod single_instance;
 pub mod speech;

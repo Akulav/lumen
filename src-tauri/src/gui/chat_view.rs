@@ -4,12 +4,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, InteractiveText, SharedString, StyledText, Window};
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, InteractiveText, SharedString, Window};
 use serde_json::Value;
 
 use super::app::{ease_out, Live, Lumen, Page};
 use super::fit;
 use super::markdown::{Block, Inline, Span};
+use super::select::{Gap, Selection};
 use super::theme::{Theme, MONO};
 use super::widgets::{self, icon, Kind};
 use crate::commands;
@@ -482,14 +483,22 @@ impl Lumen {
 
     /// Scrolled up by more than a little.
     fn away_from_end(&self) -> bool {
-        let gap = f32::from(self.chat_scroll.max_offset().height) + f32::from(self.chat_scroll.offset().y);
-        !self.stick_bottom && gap > 160. && self.open.is_some()
+        !self.stick_bottom && self.away_by(160.) && self.open.is_some()
+    }
+
+    fn away_by(&self, pixels: f32) -> bool {
+        f32::from(self.chat_scroll.max_offset().height) + f32::from(self.chat_scroll.offset().y) > pixels
     }
 
     /// Follows a growing reply by gliding to its end (jumping there with every line made the text hard to read).
     fn follow_end(&mut self, window: &mut Window) {
         let dt = self.follow_at.elapsed().as_secs_f32().min(0.05);
         self.follow_at = Instant::now();
+        // (selecting text: the page must hold still)
+        if self.sel.dragging() {
+            self.stick_bottom = self.stick_bottom && !self.away_by(60.);
+            return;
+        }
         if !self.stick_bottom {
             return;
         }
@@ -521,6 +530,7 @@ impl Lumen {
 
     fn render_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_end(window);
+        self.sel.begin();
         // (taken out for the time of drawing, not copied: tool results can be megabytes, and this runs every frame)
         let Some(messages) = self.open.as_mut().map(|o| std::mem::take(&mut o.messages)) else { return div().id("thread") };
         let busy = self.open.as_ref().is_some_and(|o| o.busy);
@@ -529,6 +539,8 @@ impl Lumen {
             o.messages = messages;
         }
         let scroll = self.chat_scroll.clone();
+        let mark = gpui::Rgba { a: 0.32, ..self.theme.accent };
+        let overlay = self.sel.overlay(self.chat_scroll.clone(), mark);
         let col_w = reading_width(window);
         div()
             .id("thread")
@@ -545,7 +557,7 @@ impl Lumen {
             }))
             // an exact width, not w_full + max_w: with max_w Taffy measured the text against the wider thread first
             // and kept that shorter height, so the end of long chats could not be scrolled into view
-            .child(div().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w(px(col_w)).flex_none().flex().flex_col().gap(px(18.)).children(items)))
+            .child(div().relative().w_full().flex().flex_col().items_center().py(px(20.)).px(px(24.)).child(div().w(px(col_w)).flex_none().flex().flex_col().gap(px(18.)).children(items)).child(overlay))
     }
 
     /// The conversation as elements. Everything between a question and its answer (thinking, tool steps) is one
@@ -692,7 +704,8 @@ impl Lumen {
                     .bg(t.user_bubble)
                     .text_size(px(14.5))
                     .line_height(px(22.))
-                    .child(content.clone())
+                    .cursor_text()
+                    .child(self.sel.styled(format!("u-{}", m.id), content.clone(), Gap::Paragraph, "", Vec::new()))
                     .into_any_element(),
             })
             .child(
@@ -753,7 +766,7 @@ impl Lumen {
             .gap(px(8.))
             .group("asst")
             .when(m.compressed, |d| d.opacity(0.55))
-            .child(render_blocks(&blocks, t, &m.id))
+            .child(render_blocks(&blocks, t, &m.id, &self.sel))
             .when(m.content.trim().is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.text3).child("Stopped before an answer.")))
             .when(meta["finish"] == "length" && !m.content.trim().is_empty(), |d| {
                 d.child(div().w_full().text_size(px(12.5)).text_color(t.warn).child("Cut off here: the context window is full. Write \"continue\" to go on."))
@@ -805,6 +818,10 @@ impl Lumen {
     }
 
     fn toggle(&mut self, key: &str) {
+        // (what was opened stays under the mouse, instead of the page gliding on to its new end)
+        if !self.open.as_ref().is_some_and(|o| o.busy) {
+            self.stick_bottom = false;
+        }
         if !self.show_reasoning.remove(key) {
             self.show_reasoning.insert(key.to_string());
         }
@@ -914,14 +931,14 @@ impl Lumen {
             return col.into_any_element();
         }
         match step {
-            Step::Think { text, .. } => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(text.trim().to_string())),
-            Step::Compress(m) => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(m.meta["summary"].as_str().or(m.meta["error"].as_str()).unwrap_or("").to_string())),
+            Step::Think { text, .. } => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(self.sel.text(format!("st-{id}"), text.trim().to_string()))),
+            Step::Compress(m) => col.child(div().w_full().px(px(6.)).pb(px(6.)).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(self.sel.text(format!("st-{id}"), m.meta["summary"].as_str().or(m.meta["error"].as_str()).unwrap_or("").to_string()))),
             Step::Tool(m) => {
                 // a file change shows its diff and can be undone; other tools show their result
                 let d = &m.meta["display"];
                 let diff = (d["kind"] == "diff").then(|| d["diff"].as_str().unwrap_or("").to_string());
                 let shown = diff.unwrap_or_else(|| m.content.clone()).chars().take(4000).collect::<String>();
-                col.child(div().w_full().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.)).text_color(t.text2).child(shown)).when_some(d["backup"].as_str().map(str::to_string), |d, b| {
+                col.child(div().w_full().p(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO).text_size(px(12.)).text_color(t.text2).child(self.sel.text(format!("st-{id}"), shown))).when_some(d["backup"].as_str().map(str::to_string), |d, b| {
                     d.child(div().child(widgets::button(SharedString::from(format!("undo-{}", m.id)), "Undo this change", Kind::Secondary, true, t).h(px(28.)).on_click(cx.listener(move |me, _, _, cx| {
                         match commands::undo_change(State(&me.st), b.clone()) {
                             Ok(msg) => me.toast(msg, false),
@@ -935,7 +952,6 @@ impl Lumen {
         .into_any_element()
     }
 
-    /// Compression, research, and errors (`retry`: the turn that failed is the last thing in the chat).
     /// Answer the last message again. The old attempt leaves the screen at once, like it leaves the chat.
     fn regenerate(&mut self) {
         let Some(o) = &mut self.open else { return };
@@ -948,6 +964,7 @@ impl Lumen {
         commands::regenerate(self.app.clone(), o.chat.id.clone(), self.think, self.web);
     }
 
+    /// Compression, research, and errors (`retry`: the turn that failed is the last thing in the chat).
     fn render_event(&self, m: &Message, retry: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let meta = &m.meta;
@@ -969,7 +986,7 @@ impl Lumen {
                 .border_1()
                 .border_color(gpui::Rgba { a: 0.35, ..t.bad })
                 .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(icon("warn", 16., t.bad)).child("The reply stopped with an error"))
-                .child(div().w_full().text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(brief))
+                .child(div().w_full().text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(self.sel.text(format!("err-{}", m.id), brief)))
                 .when(retry || more, |d| {
                     d.child(div().flex().gap(px(8.)).when(retry, |d| d.child(widgets::icon_button(SharedString::from(format!("retry-{}", m.id)), "refresh", "Try again", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
                         me.regenerate();
@@ -1063,7 +1080,7 @@ impl Lumen {
                         }),
                 )
             })
-            .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live")))
+            .when(!l.content.is_empty(), |d| d.child(render_blocks(&blocks, t, "live", &self.sel)))
             .when(l.tps > 0.0 && l.tool.is_none(), |d| d.child(div().text_size(px(11.5)).text_color(t.text3).child(format!("{:.1} tok/s · {} tokens", l.tps, l.tokens))))
     }
 
@@ -1261,7 +1278,6 @@ impl Lumen {
         let file = d["file"].as_str().unwrap_or("").to_string();
         let path = self.st.paths.attachments.join(&file);
         let (w, h) = (d["width"].as_f64().unwrap_or(1024.), d["height"].as_f64().unwrap_or(1024.));
-        let prompt = d["prompt"].as_str().unwrap_or("").to_string();
         let info = format!(
             "{} · {}×{} · seed {}{}",
             d["model"].as_str().unwrap_or("image"),
@@ -1276,7 +1292,6 @@ impl Lumen {
         let shown_h = h.min(640.);
         let shown_w = w * shown_h / h;
         let p2 = path.clone();
-        let copy = prompt.clone();
         div()
             .w_full()
             .flex()
@@ -1303,8 +1318,7 @@ impl Lumen {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(small_action("img-copy", &m.id, "copy", "Copy the prompt", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                    .children(self.image_folder_actions(&m.id, std::slice::from_ref(images.first().unwrap_or(&d)), cx))
+                    .children(self.image_actions(&m.id, std::slice::from_ref(images.first().unwrap_or(&d)), d["model"].as_str().unwrap_or(""), cx))
                     .child(
                         div()
                             .id(SharedString::from(format!("img-info-{}", m.id)))
@@ -1312,36 +1326,86 @@ impl Lumen {
                             .text_size(px(11.5))
                             .text_color(t.text3)
                             .cursor_pointer()
-                            .child(format!("{info} · {}", if open { "hide prompt ▾" } else { "prompt ▸" }))
+                            .child(format!("{info} · {}", if open { "hide prompts ▾" } else { "prompts ▸" }))
                             .on_click(cx.listener(move |me, _, _, cx| {
-                                if !me.show_reasoning.remove(&key) {
-                                    me.show_reasoning.insert(key.clone());
-                                }
+                                me.toggle(&key);
                                 cx.notify();
                             })),
                     ),
             )
             .children(images.iter().find_map(saved_dir).map(|dir| div().text_size(px(12.)).text_color(t.text3).child(format!("Saved in {}", dir.display()))))
             .children(notes_lines(&d, t))
-            .when(open, |d| d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).text_size(px(12.5)).text_color(t.text2).child(prompt)))
+            .when(open, |x| x.child(self.render_prompts(&m.id, std::slice::from_ref(images.first().unwrap_or(&d)))))
             .into_any_element()
     }
 
-    /// "Show the folder" (where the copies are, else the chat's own) and "Save to a folder…".
-    fn image_folder_actions(&self, id: &str, images: &[Value], cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 2] {
+    /// The prompts and negative prompts used, as text to select, each with its own copy button.
+    fn render_prompts(&self, id: &str, images: &[Value]) -> impl IntoElement {
+        let t = self.theme;
+        let many = images.len() > 1;
+        let mut col = div().w_full().flex().flex_col().gap(px(10.)).p(px(12.)).rounded(px(10.)).bg(t.surface).border_1().border_color(t.line);
+        for (i, im) in images.iter().enumerate() {
+            let n = if many { format!(" {}", i + 1) } else { String::new() };
+            // (one call has the same negative for all its pictures, unless the safety words differ: shown once)
+            let same = i > 0 && images[i - 1]["negative"] == im["negative"];
+            for (kind, label, text) in [("p", format!("Prompt{n}"), &im["prompt"]), ("n", format!("Negative prompt{n}"), if same { &Value::Null } else { &im["negative"] })] {
+                let Some(text) = text.as_str().filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+                let copy = text.clone();
+                col = col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div().flex().items_center().gap(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child(label).child(
+                                small_action(&format!("copy-{kind}{i}"), id, "copy", if kind == "p" { "Copy this prompt" } else { "Copy this negative prompt" }, t)
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                            ),
+                        )
+                        .child(div().w_full().text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(self.sel.text(format!("img-{kind}{i}-{id}"), text))),
+                );
+            }
+        }
+        col
+    }
+
+    /// Copy everything about the prompts, show the folder (where the copies are, else the chat's own), save the
+    /// pictures or their prompts to a folder.
+    fn image_actions(&self, id: &str, images: &[Value], model: &str, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 4] {
         let t = self.theme;
         let dir = images.iter().find_map(saved_dir).filter(|d| d.is_dir()).unwrap_or_else(|| self.st.paths.attachments.clone()).to_string_lossy().into_owned();
         let files: Vec<(String, String)> = images.iter().filter_map(|i| Some((i["file"].as_str()?.to_string(), i["name"].as_str().unwrap_or("image").to_string()))).collect();
+        let all = images.iter().map(|i| prompt_text(i, model)).collect::<Vec<_>>().join("\n\n");
+        // (called like the pictures, so they sort next to them)
+        let texts: Vec<(String, String)> = images
+            .iter()
+            .map(|i| {
+                let saved = i["saved"].as_str().and_then(|p| std::path::Path::new(p).file_stem()).map(|s| s.to_string_lossy().into_owned());
+                (saved.unwrap_or_else(|| i["name"].as_str().unwrap_or("image").to_string()), prompt_text(i, model))
+            })
+            .collect();
         [
+            small_action("img-copy", id, "copy", if images.len() > 1 { "Copy the prompts and negative prompts" } else { "Copy the prompt and negative prompt" }, t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))),
             small_action("img-folder", id, "folder", "Show in its folder", t).on_click(move |_, _, _| {
                 let _ = commands::open_path(dir.clone());
             }),
-            small_action("img-save", id, "download", "Save to a folder…", t).on_click(cx.listener(move |me, _, _, cx| {
+            small_action("img-save", id, "download", if images.len() > 1 { "Save the images to a folder…" } else { "Save the image to a folder…" }, t).on_click(cx.listener(move |me, _, _, cx| {
                 let files = files.clone();
                 me.run(cx, commands::pick_folder(), move |me, dir, _| {
                     let Some(dir) = dir else { return };
                     match commands::save_images(State(&me.st), files, dir.clone()) {
                         Ok(()) => me.toast(format!("Saved in {dir}"), false),
+                        Err(e) => me.toast(e, true),
+                    }
+                });
+            })),
+            small_action("img-text", id, "file", "Save the prompts as text…", t).on_click(cx.listener(move |me, _, _, cx| {
+                let texts = texts.clone();
+                me.run(cx, commands::pick_folder(), move |me, dir, _| {
+                    let Some(dir) = dir else { return };
+                    match commands::save_prompts(texts, dir.clone()) {
+                        Ok(()) => me.toast(format!("Prompts saved in {dir}"), false),
                         Err(e) => me.toast(e, true),
                     }
                 });
@@ -1358,8 +1422,6 @@ impl Lumen {
         let (w, h) = (images[0]["width"].as_f64().unwrap_or(1024.), images[0]["height"].as_f64().unwrap_or(1024.));
         let secs: f64 = images.iter().filter_map(|i| i["elapsed_ms"].as_f64()).sum::<f64>() / 1000.;
         let info = format!("{} · {n} images · {}×{}{}", d["model"].as_str().unwrap_or("image"), w as u32, h as u32, if secs > 0. { format!(" · {secs:.0}s") } else { String::new() });
-        let prompts: Vec<String> = images.iter().map(|i| i["prompt"].as_str().unwrap_or("").to_string()).collect();
-        let all = prompts.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join("\n\n");
         let open = self.show_reasoning.contains(&m.id);
         let key = m.id.clone();
         // tiles 200 px high, keeping the pictures' shape
@@ -1394,8 +1456,7 @@ impl Lumen {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(small_action("img-copy", &m.id, "copy", "Copy the prompts", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))))
-                    .children(self.image_folder_actions(&m.id, images, cx))
+                    .children(self.image_actions(&m.id, images, d["model"].as_str().unwrap_or(""), cx))
                     .child(
                         div()
                             .id(SharedString::from(format!("img-info-{}", m.id)))
@@ -1405,19 +1466,28 @@ impl Lumen {
                             .cursor_pointer()
                             .child(format!("{info} · {}", if open { "hide prompts ▾" } else { "prompts ▸" }))
                             .on_click(cx.listener(move |me, _, _, cx| {
-                                if !me.show_reasoning.remove(&key) {
-                                    me.show_reasoning.insert(key.clone());
-                                }
+                                me.toggle(&key);
                                 cx.notify();
                             })),
                     ),
             )
             .children(images.iter().find_map(saved_dir).map(|dir| div().text_size(px(12.)).text_color(t.text3).child(format!("Saved in {}", dir.display()))))
             .children(notes_lines(d, t))
-            .when(open, |d| {
-                d.child(div().w_full().p(px(10.)).rounded(px(10.)).bg(t.surface).flex().flex_col().gap(px(6.)).text_size(px(12.5)).text_color(t.text2).children(prompts.into_iter().enumerate().map(|(i, p)| div().child(format!("{}. {p}", i + 1)))))
-            })
+            .when(open, |x| x.child(self.render_prompts(&m.id, images)))
     }
+}
+
+/// A picture's prompts and settings as text, in the form other image programs write and read.
+fn prompt_text(im: &Value, model: &str) -> String {
+    let mut s = im["prompt"].as_str().unwrap_or("").to_string();
+    if let Some(n) = im["negative"].as_str().filter(|n| !n.is_empty()) {
+        s.push_str(&format!("\nNegative prompt: {n}"));
+    }
+    s.push_str(&format!("\nSeed: {}, Size: {}x{}", im["seed"], im["width"], im["height"]));
+    if !model.is_empty() {
+        s.push_str(&format!(", Model: {model}"));
+    }
+    s
 }
 
 /// The folder a generated picture's copy was saved in.
@@ -1549,7 +1619,7 @@ fn small_action(prefix: &str, id: &str, name: &'static str, tip: &str, t: Theme)
 }
 
 /// Styled text for one line of inline markdown; links open in the browser.
-fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement {
+fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32, sel: &Selection, gap: Gap, marker: &str) -> AnyElement {
     let mut hl = Vec::new();
     for (r, s) in &inl.spans {
         let style = match s {
@@ -1566,16 +1636,20 @@ fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement 
         };
         hl.push((r.clone(), style));
     }
-    let styled = StyledText::new(inl.text.clone()).with_highlights(hl);
+    let styled = sel.styled(id.clone(), inl.text.clone(), gap, marker, hl);
     // (w_full: without a definite width GPUI measures the text as one unwrapped line while laying out the
     // column, then paints it wrapped, so the thread came out shorter than its text and the end was unreachable)
-    let body = div().w_full().min_w(px(0.)).text_size(px(size)).line_height(px(size * 1.6));
+    let body = div().w_full().min_w(px(0.)).cursor_text().text_size(px(size)).line_height(px(size * 1.6));
     if inl.links.is_empty() {
         return body.child(styled).into_any_element();
     }
     let urls: Vec<String> = inl.links.iter().map(|(_, u)| u.clone()).collect();
     let ranges = inl.links.iter().map(|(r, _)| r.clone()).collect();
+    let sel = sel.clone();
     body.child(InteractiveText::new(id, styled).on_click(ranges, move |i, _, _| {
+        if !sel.is_empty() {
+            return; // (the link's text was selected, not clicked)
+        }
         if let Some(u) = urls.get(i).filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
             let _ = commands::open_url(u.clone());
         }
@@ -1584,7 +1658,7 @@ fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32) -> AnyElement 
 }
 
 /// A reply's markdown as elements.
-pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement {
+fn render_blocks(blocks: &[Block], t: Theme, key: &str, sel: &Selection) -> impl IntoElement {
     let mut col = div().w_full().flex().flex_col().gap(px(10.)).text_color(t.text);
     for (i, b) in blocks.iter().enumerate() {
         let id = SharedString::from(format!("md-{key}-{i}"));
@@ -1596,9 +1670,9 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                     3 => 16.5,
                     _ => 15.,
                 };
-                div().pt(px(if *level <= 2 { 6. } else { 2. })).font_weight(FontWeight::BOLD).child(inline_el(inl, t, id, size)).into_any_element()
+                div().pt(px(if *level <= 2 { 6. } else { 2. })).font_weight(FontWeight::BOLD).child(inline_el(inl, t, id, size, sel, Gap::Paragraph, "")).into_any_element()
             }
-            Block::Para(inl) => inline_el(inl, t, id, 14.5),
+            Block::Para(inl) => inline_el(inl, t, id, 14.5, sel, Gap::Paragraph, ""),
             // (block layout with the marker placed absolutely: wrapped text in a flex row was measured as
             // one line, so every wrapped bullet made the thread too short and hid the end of the chat)
             Block::Item(indent, marker, inl) => {
@@ -1608,12 +1682,12 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                     .w_full()
                     .pl(px(left + 22.))
                     .child(div().absolute().top_0().left(px(left)).text_size(px(14.5)).line_height(px(23.)).text_color(t.text3).child(marker.clone()))
-                    .child(inline_el(inl, t, id, 14.5))
+                    .child(inline_el(inl, t, id, 14.5, sel, if i > 0 && matches!(blocks[i - 1], Block::Item(..)) { Gap::Line } else { Gap::Paragraph }, &format!("{}{marker}", "  ".repeat(*indent))))
                     .into_any_element()
             }
-            Block::Quote(inl) => div().pl(px(12.)).border_l_2().border_color(t.line2).text_color(t.text2).child(inline_el(inl, t, id, 14.)).into_any_element(),
+            Block::Quote(inl) => div().pl(px(12.)).border_l_2().border_color(t.line2).text_color(t.text2).child(inline_el(inl, t, id, 14., sel, Gap::Paragraph, "")).into_any_element(),
             Block::Rule => div().h(px(1.)).bg(t.line2).my(px(4.)).into_any_element(),
-            Block::Math(m) => div().flex().justify_center().py(px(6.)).px(px(12.)).rounded(px(10.)).bg(t.surface).text_size(px(16.)).text_color(t.text).italic().child(m.clone()).into_any_element(),
+            Block::Math(m) => div().flex().justify_center().py(px(6.)).px(px(12.)).rounded(px(10.)).bg(t.surface).text_size(px(16.)).text_color(t.text).italic().cursor_text().child(sel.styled(id, m.clone(), Gap::Paragraph, "", Vec::new())).into_any_element(),
             Block::Code { lang, text } => {
                 let copy = text.clone();
                 let label = if lang == "mermaid" { "diagram (mermaid source)".to_string() } else if lang.is_empty() { "code".into() } else { lang.clone() };
@@ -1652,7 +1726,7 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                     )
                     // (wrapped, not scrolled sideways: inside a horizontal scroller the text was measured as one
                     // long line but painted wrapped, so the thread's height came out short)
-                    .child(div().id(SharedString::from(format!("code-{key}-{i}"))).w_full().min_w(px(0.)).p(px(12.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(text.clone()))
+                    .child(div().id(SharedString::from(format!("code-{key}-{i}"))).w_full().min_w(px(0.)).p(px(12.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.text2).child(sel.text(id, text.clone())))
                     .into_any_element()
             }
             Block::Table(rows) => {
@@ -1662,7 +1736,7 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
                     // (a definite width per cell, so wrapped cell text is measured at its real width)
                     let share = gpui::relative(1.0 / row.len().max(1) as f32);
                     for (c, cell) in row.iter().enumerate() {
-                        line = line.child(div().flex_none().w(share).min_w(px(0.)).px(px(10.)).py(px(6.)).child(inline_el(cell, t, SharedString::from(format!("md-{key}-{i}-{r}-{c}")), 13.5)));
+                        line = line.child(div().flex_none().w(share).min_w(px(0.)).px(px(10.)).py(px(6.)).child(inline_el(cell, t, SharedString::from(format!("md-{key}-{i}-{r}-{c}")), 13.5, sel, if c > 0 { Gap::Cell } else if r > 0 { Gap::Line } else { Gap::Paragraph }, "")));
                     }
                     table = table.child(line);
                 }
@@ -1677,6 +1751,13 @@ pub fn render_blocks(blocks: &[Block], t: Theme, key: &str) -> impl IntoElement 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prompts_as_text() {
+        let im = json!({"prompt": "a red fox", "negative": "blurry", "seed": 5, "width": 1024, "height": 768});
+        assert_eq!(prompt_text(&im, "JANKU"), "a red fox\nNegative prompt: blurry\nSeed: 5, Size: 1024x768, Model: JANKU");
+        assert_eq!(prompt_text(&json!({"prompt": "x", "seed": 1, "width": 8, "height": 8}), ""), "x\nSeed: 1, Size: 8x8");
+    }
 
     #[test]
     fn steps_become_one_line() {

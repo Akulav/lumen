@@ -378,6 +378,14 @@ pub fn save_images(state: S, images: Vec<(String, String)>, dir: String) -> R<()
     Ok(())
 }
 
+/// Writes the prompts of generated images (a file name without ending, and the text) as .txt files to `dir`.
+pub fn save_prompts(prompts: Vec<(String, String)>, dir: String) -> R<()> {
+    for (name, text) in prompts {
+        crate::imagesave::save_as(std::path::Path::new(&dir), &name, "txt", text.as_bytes()).map_err(e)?;
+    }
+    Ok(())
+}
+
 /// The composer's attach button: files to send with the next message (paths; None if cancelled).
 pub async fn pick_files() -> Option<Vec<String>> {
     rfd::AsyncFileDialog::new()

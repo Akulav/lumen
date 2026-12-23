@@ -34,7 +34,58 @@ pub fn lan_ip() -> Option<String> {
 
 /// The link for the phone. The key sits after `#`, which browsers never send over the network; the page keeps it.
 pub fn link(ip: &str, port: u16, key: &str) -> String {
-    format!("http://{ip}:{port}/#key={}", urlencoding::encode(key))
+    format!("https://{ip}:{port}/#key={}", urlencoding::encode(key))
+}
+
+/// HTTPS for the address `ip` of this computer, with a certificate Lumen makes itself (iPhones refuse plain http, and
+/// the key and the chats are better encrypted). Phones ask once whether to trust it, so it is kept: one per address.
+pub fn tls(data: &std::path::Path, ip: std::net::IpAddr) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+    use std::{collections::HashMap, net::IpAddr, sync::OnceLock, time::Duration};
+    use tokio_rustls::rustls::{self, pki_types::PrivateKeyDer};
+    static MADE: OnceLock<parking_lot::Mutex<HashMap<IpAddr, tokio_rustls::TlsAcceptor>>> = OnceLock::new();
+    let mut made = MADE.get_or_init(Default::default).lock();
+    if let Some(t) = made.get(&ip) {
+        return Ok(t.clone());
+    }
+    let dir = data.join("https");
+    let name = ip.to_string().replace(':', "-");
+    let (cert_file, key_file) = (dir.join(format!("{name}.cer")), dir.join(format!("{name}.key")));
+    const DAY: u64 = 24 * 3600;
+    // (Apple allows at most 825 days)
+    let fresh = std::fs::metadata(&cert_file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() < 780 * DAY));
+    let accept = |cert: Vec<u8>, key: Vec<u8>| -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+        let key = PrivateKeyDer::try_from(key).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(vec![cert.into()], key)?;
+        Ok(Arc::new(config).into())
+    };
+    let kept = match (fresh, std::fs::read(&cert_file), std::fs::read(&key_file)) {
+        (true, Ok(c), Ok(k)) => accept(c, k).ok(),
+        _ => None,
+    };
+    let tls = match kept {
+        Some(t) => t,
+        None => {
+            let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+            let mut p = rcgen::CertificateParams::new(vec![ip.to_string(), "localhost".into()])?;
+            p.distinguished_name.push(rcgen::DnType::CommonName, "Lumen on this computer");
+            p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let now = rcgen::date_time_ymd(1970, 1, 1) + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            p.not_before = now - Duration::from_secs(DAY);
+            p.not_after = now + Duration::from_secs(820 * DAY);
+            let cert = p.self_signed(&pair)?.der().to_vec();
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&key_file, pair.serialize_der())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::write(&cert_file, &cert)?;
+            accept(cert, pair.serialize_der())?
+        }
+    };
+    made.insert(ip, tls.clone());
+    Ok(tls)
 }
 
 /// One request under `/lumen` (the key was already checked).
@@ -194,6 +245,6 @@ mod tests {
         for bad in ["../settings.json", "..\\..\\x.png", "C:x.png", ".png", "a/b.png", "lumen.db", "%2e%2e.png"] {
             assert!(image(&state, bad).is_none(), "{bad}");
         }
-        assert_eq!(link("192.168.1.5", 8080, "a b"), "http://192.168.1.5:8080/#key=a%20b");
+        assert_eq!(link("192.168.1.5", 8080, "a b"), "https://192.168.1.5:8080/#key=a%20b");
     }
 }
