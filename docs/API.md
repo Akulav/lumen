@@ -19,62 +19,16 @@ each: what it does, how and why. How the parts fit together is in [ARCHITECTURE.
 
 ## Local API
 
-**Settings → Phone & API → Local API**, off by default. When on, other programs on this PC (editor plugins, scripts, any app that
-speaks the OpenAI protocol) use the model Lumen has loaded at `http://127.0.0.1:<port>/v1` (port **1235** by
-default). Why: one model in memory serves Lumen and your other tools, instead of each loading its own.
+**Settings → Phone & API → Local API**, off by default. When on, other programs use Lumen's models at
+`http://127.0.0.1:1235/v1`, as if it were OpenAI's server. Why: one model in memory serves Lumen and your other tools,
+instead of each loading its own.
 
-It is a small HTTP/1.1 server in front of Lumen's private `llama-server`s: it adds their private key, **loads the model**
-a request needs, and streams the answer back as it arrives. OpenAI's own client libraries work with it: set the base
-URL to `http://127.0.0.1:1235/v1` and the API key to the one in Settings.
+**Full documentation, with examples: [LOCAL_API.md](LOCAL_API.md)**: every endpoint and field, connecting an app or a
+phone, how models are loaded, errors, limits and security.
 
-| Method | Path | Answer |
-|---|---|---|
-| `GET` | `/v1/models` | Every installed model, the loaded (or last used) one first: `{"object": "list", "data": [{"id": "<model file>", "object": "model", "owned_by": "lumen", "created": <seconds>}]}`. Loads nothing |
-| `GET` | `/v1/models/{id}` | One of them, or `404` |
-| `POST` | `/v1/chat/completions` | Chat, with `"stream": true` as server-sent events. Tools and pictures (`image_url`) work when the model supports them |
-| `POST` | `/v1/responses` | OpenAI's Responses API as llama-server implements it, also streamed. Nothing is stored: `previous_response_id` doesn't work |
-| `POST` | `/v1/completions` | Plain text completion |
-| `POST` | `/v1/embeddings` | From Qwen3-Embedding 0.6B (1024 numbers, on the CPU), the model of the project search, whatever `model` says. The first use downloads it (about 640 MB) |
-| `POST` | `/v1/images/generations` | Pictures from the image model and quality chosen in Settings → Images; see below |
-| `POST` | `/v1/messages`, `/v1/messages/count_tokens` | Anthropic's Messages API as llama-server implements it |
-| `GET` | `/` | Lumen's page for other devices ([below](#lumen-in-a-browser)) |
-| `GET` | `/health` (or `/v1`) | `{"status": "ok", "server": "Lumen"}` |
-
-Every path also works without `/v1`, or with it twice (apps differ in whether they add it). **Not supported:** audio, files,
-batches, fine-tuning, assistants / threads, moderations, image edits and variations.
-
-- **Which model answers:** `model` can name any installed model: its file name from `/v1/models`, with or without
-  `.gguf`, in any case. When it isn't the loaded one, Lumen switches to it first, or answers `409` while a reply is
-  running (in Lumen or for another program). A name Lumen doesn't have (`gpt-4o`) or none uses the loaded model, or loads the last used one.
-- **Waiting for a model:** loading can take a minute. A streamed request gets a comment line (`: loading the model`) every
-  5 seconds meanwhile, so that clients don't give up; an error after that arrives as a `data: {"error": …}` event with
-  status `200`. Without `stream` the connection stays silent until the answer: set a long timeout.
-- **Pictures:** `prompt` is required; `n` (up to 10), `size` (only its shape counts: square, portrait, landscape, tall,
-  wide), and Lumen's own `negative_prompt` and `seed` are optional. The answer holds `b64_json` PNGs (with
-  `"response_format": "url"`, `data:` URLs) and arrives when all are done. `409` while a reply or another picture is
-  running, `400` for a prompt Lumen refuses to draw. The chat model may leave the GPU for it and comes back afterwards.
-- **Key:** when Settings has an API key, every request needs `Authorization: Bearer <key>` (or `x-api-key` / `api-key`), else `401`.
-- **Network access** (off by default) listens on every interface instead of `127.0.0.1` and **requires a key**: without
-  one the API refuses to start. Windows Firewall must let Lumen in (button on the same page).
-- **http or https:** both on the same port. The https certificate is made by Lumen itself, which browsers let you accept but
-  most apps refuse: give apps the `http://` address, on a network you trust, since the key and the chats are then
-  readable on it. A private network such as Tailscale encrypts them.
-- **No CORS headers**, so web pages in a browser can't read its answers.
-- One request per connection (`Connection: close`); headers up to 64 KiB, bodies up to 64 MiB.
-- Errors use OpenAI's shape `{"error": {"message": "…", "type": "…"}}`: `400`/`413`/`431` for a bad request,
-  `401`, `404` unknown endpoint, `405` wrong method, `409` busy, `503` when no model can be loaded or llama-server doesn't answer.
-- A client that hangs up ends the request, which stops the generation.
-- Every request of a program is one line in `logs/lumen.log` (`[api] <address> GET /v1/models -> 200`), and the last one
-  is shown in Settings: the first place to look when an app doesn't connect.
-
-**Connecting an app on a phone:** Settings → Phone & API → **Connect an app** shows the address and the key to copy, and
-each as a QR code holding just that text, for apps that scan into a field. The big QR code above it is for the phone's
-camera: it opens Lumen's web page and isn't an API address.
-
-```sh
-curl http://127.0.0.1:1235/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
-```
+In short: models, chat completions, responses, text completions, embeddings, image generation and Anthropic's messages.
+It is a small HTTP/1.1 server (`api.rs`) in front of Lumen's private `llama-server`s: it adds their private key, loads the
+model a request needs, and streams the answer back as it arrives.
 
 ### Lumen in a browser
 
@@ -86,26 +40,10 @@ network, the page (`assets/web`, served without a key because it holds no data) 
 settings show that, with a button that adds the rule: TCP, only `lumen.exe`, only the local subnet, on every kind of network.
 Windows asks for the administrator's OK. On Linux allow the port yourself (for example `sudo ufw allow <port>/tcp`).
 
-The page uses these paths, which **always** need the key, and which refuse everything (`403`) when no key is set:
-
-| Method | Path | Answer |
-|---|---|---|
-| `GET` | `/lumen/state` | `model`, `status` (a sentence), `led`, `thinking`, `vision`, `chats`, `models`, `projects`, `version` |
-| `POST` | `/lumen/search` | `{"text"}` → `{"ids"}` of the chats whose messages contain it |
-| `POST` | `/lumen/model` | `{"file"}`: loads this installed model (`409` while a reply is running) |
-| `POST` | `/lumen/chats` | `{"project"?}` → a new chat: `{"id"}` |
-| `GET` | `/lumen/chats/{id}` | `title`, `busy`, `items` (`user`, `text`, `work`, `images`, `research`, `note`, `error`), `queued`, `used` / `room` (context) |
-| `GET` | `/lumen/chats/{id}/live` | A stream of JSON lines while the page is open: `rev` (changes when something was stored), `busy`, `asks` (a command waits for an OK on the computer), `tool`, and the reply being written (`reply` its id, `start`, `add` the next piece) |
-| `POST` | `/lumen/chats/{id}/send` | `{"text", "think"?, "web"?, "research"?, "files"?: [{"name", "data": "data:…"}]}`; queued when a reply is running |
-| `POST` | `/lumen/chats/{id}/again` | `{"message"?, "text"?, "think"?, "web"?}`: asks a question again (the last one without `message`), with a new text if there is one; what came after it is deleted |
-| `POST` | `/lumen/chats/{id}/stop` | Stops the reply |
-| `POST` | `/lumen/chats/{id}/rename`, `/pin`, `/delete` | `{"title"}`, `{"pinned"}`, nothing |
-| `GET` | `/lumen/images/{file}` | A picture from the chats, by plain file name |
-
-File contents, tool results and thinking text are left out; settings, files and allowing commands stay on the computer.
 The port answers both HTTP and HTTPS. HTTPS uses a certificate Lumen makes itself, one per address, kept in
 `data/https/`: the browser warns about it the first time, because no authority signed it. Away from home, use a private
-network such as Tailscale.
+network such as Tailscale. The page's own endpoints (`/lumen/…`) are in
+[LOCAL_API.md](LOCAL_API.md#the-web-pages-own-endpoints).
 
 ## MCP servers
 

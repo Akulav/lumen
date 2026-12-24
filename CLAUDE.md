@@ -220,7 +220,7 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   `rev` changes. Uploads arrive as `data:` URLs, never as a path. Changes made there reach the window as `chats-changed` /
   `chat-cut` events. `platform::firewall_allows` reads the firewall rules; the rule itself needs the user's UAC OK.
 - Phone (`phone.rs`): nothing under `/lumen/` without a key, no file contents or thinking, no approvals from the phone.
-- Local API (`api.rs`): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers. `ensure_model`
+- Local API (`api.rs`, documented in `docs/LOCAL_API.md`: update it with every change; its examples are meant to run as written): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers. `ensure_model`
   loads the model an app names, never while a reply runs (`in_use` / `generations`); apps get the `http://` address (they refuse
   our certificate); every request is logged (`[api] ip GET /v1/models -> 200`) and shown in Settings (`api_last`).
 - Tool file access goes through `tools::resolve` (keeps paths inside the project folder) and `backup()` before writing.

@@ -80,7 +80,7 @@ Every release also has `lumen-X.Y.Z-SHA256SUMS.txt`, so you can check your downl
 - **One-click updates** of Lumen and llama.cpp from GitHub, verified with SHA-256, into the same folder.
 - The engine stops with Lumen, even if Lumen crashes. Idle unload frees the VRAM.
 - **On your phone or another computer**: scan a QR code (Settings → Phone & API) and your chats open in the browser over your own network.
-- **In other apps**: anything that takes an OpenAI-compatible server can use Lumen's models ([docs/API.md](docs/API.md)).
+- **In other apps**: anything that takes an OpenAI-compatible server can use Lumen's models ([docs/LOCAL_API.md](docs/LOCAL_API.md)).
 - A native window drawn on the GPU (GPUI) with the system's own title bar: no browser engine inside.
 
 </td>
@@ -210,7 +210,8 @@ The llama.cpp engine is offered the same way. A copy built from source never rep
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – how the app is put together: processes, modules, data flow, security.
 - [CHANGELOG.md](CHANGELOG.md) – what changed in each release.
-- [docs/API.md](docs/API.md): the API reference: the local OpenAI-compatible API, MCP servers, the tools the model can call, the data folder and the update check
+- [docs/LOCAL_API.md](docs/LOCAL_API.md): using Lumen's models from other programs: every endpoint, with examples
+- [docs/API.md](docs/API.md): the reference of all interfaces: the local OpenAI-compatible API, MCP servers, the tools the model can call, the data folder and the update check
 - [docs/RELEASING.md](docs/RELEASING.md): versions, the changelog, and how a tag becomes a GitHub release with checksums
 
 ## 🙏 Credits

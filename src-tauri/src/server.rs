@@ -325,6 +325,9 @@ pub async fn start_llm_with(app: &AppHandle, model_file: &str, min_ctx: u32) -> 
     let mut args: Vec<String> = vec![
         "-m".into(),
         model_path.to_string_lossy().into(),
+        // (answers name the model; without this it is the whole path, with the user's name in it)
+        "--alias".into(),
+        model_file.to_string(),
         "--host".into(),
         "127.0.0.1".into(),
         "--port".into(),
@@ -522,6 +525,7 @@ pub async fn ensure_embed(app: &AppHandle) -> Result<u16> {
     let args: Vec<String> = [
         "-m", &model.to_string_lossy(),
         "--host", "127.0.0.1", "--port", &port.to_string(),
+        "--alias", EMBED_FILE,
         "--embedding", "--pooling", "last",
         "--ctx-size", "16384", "--parallel", "8", "--batch-size", "2048", "--ubatch-size", "2048",
         "--device", "none", "--gpu-layers", "0", "--fit", "off",

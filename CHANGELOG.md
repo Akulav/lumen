@@ -7,6 +7,15 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-24
+
+### Added
+- [docs/LOCAL_API.md](docs/LOCAL_API.md): the full documentation of the local API, with examples: every endpoint and field, connecting apps,
+  errors, limits, troubleshooting and security.
+
+### Fixed
+- Answers of the local API named the model by its whole path on this computer, with the Windows user name in it. Now only its file name.
+
 ## [1.7.0] - 2026-12-24
 
 ### Added
