@@ -241,7 +241,7 @@ impl Lumen {
                         .border_1()
                         .border_color(t.warn)
                         .child(div().w_full().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).child("Windows Firewall is blocking your other devices"))
-                        .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child("Until Lumen is allowed, the page won't open on them at all. Windows asks for the administrator's OK; the rule is only for Lumen, and only for devices on this network."))
+                        .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child("Until Lumen is allowed, neither the page nor an app on them can reach it. Windows asks for the administrator's OK; the rule is only for Lumen, and only for devices on this network."))
                         .child(widgets::button("phone-firewall", if self.fw_busy { "Waiting for Windows…" } else { "Allow Lumen in the firewall" }, Kind::Primary, !self.fw_busy, t).on_click(cx.listener(|me, _, _, cx| {
                             if me.fw_busy {
                                 return;
@@ -285,6 +285,64 @@ impl Lumen {
                         .child(div().w(px(320.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera, or open the address on another computer and type the key from below. The code signs in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text).child("The first time, the phone warns that the connection isn't private: it doesn't know the certificate this computer made. On an iPhone tap Show Details, then \"visit this website\"; on Android Advanced, then Proceed.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
                 )
             })
+    }
+
+    /// What to type into (or scan with) another app, and what the last one asked for.
+    fn render_connect(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let s = &self.settings;
+        let ip = crate::phone::lan_ip().filter(|_| s.api_lan);
+        let address = format!("http://{}:{}/v1", ip.as_deref().unwrap_or("127.0.0.1"), s.api_port);
+        let key = s.api_key.clone();
+        let last = self.st.api_last.read().clone().map(|(who, what, code, at)| {
+            let min = (crate::state::now_ms() - at) / 60_000;
+            let when = if min == 0 { "just now".to_string() } else if min < 60 { format!("{min} min ago") } else { format!("{} h ago", min / 60) };
+            let how = match code {
+                200 => "answered".to_string(),
+                401 => "refused: its API key is missing or wrong".into(),
+                404 => "Lumen has no such address: check what follows the port in the app".into(),
+                409 => "refused: the model was busy".into(),
+                499 => "the app hung up before the answer".into(),
+                c => format!("error {c}"),
+            };
+            (format!("Last request: {what}, {how} ({who}, {when})"), code == 200)
+        });
+        let qr = match self.app_qr {
+            "address" => qr_code(&address),
+            "key" if !key.is_empty() => qr_code(&key),
+            _ => None,
+        };
+        let row = |id: &'static str, name: &'static str, text: String, shown: String| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(64.)).flex_none().text_size(px(12.5)).text_color(t.text3).child(name))
+                .child(div().whitespace_nowrap().px(px(12.)).py(px(7.)).rounded(px(9.)).bg(t.surface2).font_family(super::theme::MONO).text_size(px(13.)).child(shown))
+                .child(widgets::icon_button(id, "copy", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Copy".into()], t.dark)).on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))))
+        };
+        let pick = |id: &'static str, label: &'static str, what: &'static str, now: &'static str, cx: &mut Context<Self>| {
+            widgets::button(id, if now == what { "Hide QR code" } else { label }, Kind::Secondary, true, t).on_click(cx.listener(move |me, _, _, cx| {
+                me.app_qr = if me.app_qr == what { "" } else { what };
+                cx.notify();
+            }))
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Connect an app"))
+            .child(row("app-address", "Address", address.clone(), address))
+            .when(!key.is_empty(), |d| d.child(row("app-key", "API key", key.clone(), "\u{2022}".repeat(12))))
+            .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child("For any app that takes an OpenAI-compatible or custom server. The model loads with the app's first message, which can take a minute. Apps can't accept this computer's own certificate, so this address is plain http: use it only on a network you trust."))
+            .when(ip.is_some(), |d| {
+                let now = self.app_qr;
+                d.child(div().flex().gap(px(8.)).child(pick("app-qr-address", "QR code: address", "address", now, cx)).when(!key.is_empty(), |d| d.child(pick("app-qr-key", "QR code: API key", "key", now, cx))))
+            })
+            .children(qr.filter(|_| ip.is_some()).map(|q| div().flex().child(q)))
+            .when_some(last, |d, (text, ok)| d.child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(if ok { t.good } else { t.warn }).child(text)))
     }
 
     fn save_fields(&mut self, cx: &mut Context<Self>) {
@@ -847,6 +905,7 @@ impl Lumen {
                 .child(switch!("api-lan", api_lan, "Allow other devices on the network", "Needs an API key; off: only this computer"))
                 .child(div().flex().gap(px(12.)).child(div().w(px(140.)).child(field!("Port", self.boxed_field("api_port", window)))).child(div().flex_1().min_w(px(0.)).child(field!("API key", self.boxed_field("api_key", window)))))
                 .child(note("Port and key apply with Save changes."))
+                .when(s.api_enabled, |d| d.child(self.render_connect(cx)))
                 .into_any_element()],
             "system" => vec![
                 widgets::card(t)

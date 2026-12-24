@@ -7,6 +7,23 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-24
+
+### Added
+- **Settings → Phone & API → Connect an app**: the address and key other apps need, to copy or as QR codes, and what the
+  last app asked for and whether it worked.
+- The local API lists every installed model, and an app can pick one by name: Lumen loads it (not in the middle of a reply).
+- The local API has OpenAI's Responses API (`/v1/responses`), image generation (`/v1/images/generations`) and Anthropic's Messages API (`/v1/messages`).
+
+### Changed
+- While a model loads, a streaming request gets a sign of life every 5 seconds, so phone apps don't give up.
+- The API accepts more ways of sending the key and the address (`x-api-key`, `/v1/v1/…`, chunked bodies).
+- Every API request is in the log, to see why an app doesn't connect. [docs/API.md](docs/API.md) says what is supported and what isn't.
+
+### Fixed
+- `/v1/embeddings` went to the chat model, which can't make them; it now uses Lumen's embedding model.
+- The model could be unloaded for being idle while another program was using it.
+
 ## [1.6.0] - 2026-12-24
 
 ### Added

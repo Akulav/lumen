@@ -14,7 +14,7 @@ use crate::platform::{process_cpu_time, process_ram, GpuMemCounter};
 /// Never while a chat is generating / compressing / researching (those register in `generations`).
 fn check_idle(app: &AppHandle, state: &AppState) {
     let minutes = state.settings.read().idle_unload_min;
-    if minutes == 0 || state.info.read().state != "ready" || !state.generations.lock().is_empty() {
+    if minutes == 0 || state.info.read().state != "ready" || crate::api::in_use() || !state.generations.lock().is_empty() {
         return;
     }
     let idle_ms = now_ms() - state.last_activity.load(Ordering::Relaxed);

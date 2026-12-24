@@ -114,6 +114,8 @@ pub struct Lumen {
     pub shown: (Page, Option<String>, Instant),
     pub born: Instant,
     pub phone_qr: bool,
+    /// the QR code for another app: "address", "key" or none
+    pub app_qr: &'static str,
     /// Windows is asking whether the firewall may let other devices in
     pub fw_busy: bool,
     pub renaming: Option<Editor>,
@@ -219,6 +221,7 @@ impl Lumen {
             shown: (Page::Chat, None, Instant::now()),
             born: Instant::now(),
             phone_qr: false,
+            app_qr: "",
             fw_busy: false,
             renaming: None,
             editing: None,

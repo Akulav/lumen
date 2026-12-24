@@ -80,6 +80,7 @@ Every release also has `lumen-X.Y.Z-SHA256SUMS.txt`, so you can check your downl
 - **One-click updates** of Lumen and llama.cpp from GitHub, verified with SHA-256, into the same folder.
 - The engine stops with Lumen, even if Lumen crashes. Idle unload frees the VRAM.
 - **On your phone or another computer**: scan a QR code (Settings → Phone & API) and your chats open in the browser over your own network.
+- **In other apps**: anything that takes an OpenAI-compatible server can use Lumen's models ([docs/API.md](docs/API.md)).
 - A native window drawn on the GPU (GPUI) with the system's own title bar: no browser engine inside.
 
 </td>

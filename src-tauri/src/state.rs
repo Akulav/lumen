@@ -375,6 +375,8 @@ pub struct AppState {
     /// The last other device that reached the API: its address, when, and whether it got through (a phone that
     /// refuses the certificate doesn't).
     pub api_seen: RwLock<Option<(String, i64, bool)>>,
+    /// The last request of another program: who, what ("GET /v1/models"), the status it got, when.
+    pub api_last: RwLock<Option<(String, String, u16, i64)>>,
 }
 
 impl AppState {
@@ -420,6 +422,7 @@ impl AppState {
             api: Mutex::new(None),
             api_status: RwLock::new(String::new()),
             api_seen: RwLock::new(None),
+            api_last: RwLock::new(None),
         })
     }
 
