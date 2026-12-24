@@ -137,6 +137,22 @@ pub fn system_prompt(state: &AppState, chat: &Chat, project: Option<&Project>, w
 /// OpenAI-style message list for the next request: system prompt (+ summary of compressed turns),
 /// then every non-compressed message. Tool calls without a stored result (cancelled turns) are
 /// dropped so the chat template never sees a dangling call.
+/// A tool call's arguments as the model server accepts them. A call cut short is broken JSON, and llama-server
+/// refuses every later request that contains it: the chat could never answer again.
+fn valid_arguments(a: &Value) -> &str {
+    a.as_str().filter(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object())).unwrap_or("{}")
+}
+
+/// Whether the model that will answer can see images: the loaded one, or (none loaded) the one that loads for it.
+pub fn can_see(state: &AppState) -> bool {
+    let i = state.info.read();
+    if i.state == "ready" {
+        return i.vision;
+    }
+    let m = i.model.clone().or_else(|| state.settings.read().last_model.clone());
+    m.is_some_and(|m| crate::models::projector_path(state, &m).exists())
+}
+
 pub fn build_messages(state: &AppState, chat: &Chat, project: Option<&Project>, web: bool) -> Result<Vec<Value>> {
     let all = state.db.messages(&chat.id)?;
     let live: Vec<&Message> = all.iter().filter(|m| !m.compressed && m.role != "event").collect();
@@ -184,7 +200,7 @@ pub fn build_messages(state: &AppState, chat: &Chat, project: Option<&Project>, 
                     .into_iter()
                     .flatten()
                     .filter(|t| t["id"].as_str().is_some_and(|id| answered.contains(id)))
-                    .map(|t| json!({"id": t["id"], "type": "function", "function": {"name": t["name"], "arguments": t["arguments"]}}))
+                    .map(|t| json!({"id": t["id"], "type": "function", "function": {"name": t["name"], "arguments": valid_arguments(&t["arguments"])}}))
                     .collect();
                 if m.content.is_empty() && calls.is_empty() {
                     continue;
@@ -255,6 +271,25 @@ pub fn image_data_url(state: &AppState, file: &str) -> Option<String> {
 /// (`meta.images`), the text of other files is read (`meta.attached`, sent with the message, and
 /// `meta.files` for the chips the window shows). Fails with a clear message for an image when the
 /// loaded model can't see, and for files that have no readable text.
+/// A temporary file, deleted when dropped.
+struct TempFile(std::path::PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn sent_file(state: &AppState, name: &str, data: &str) -> Result<TempFile> {
+    use base64::Engine;
+    let b64 = data.split_once(',').map(|x| x.1).ok_or_else(|| anyhow!("{name}: nothing to read"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
+    // (only the ending of the name is used, it picks how the file is read)
+    let ext: String = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("txt").chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+    let t = TempFile(state.paths.attachments.join(format!("{}.{ext}.part", crate::state::new_id())).with_extension(ext));
+    std::fs::write(&t.0, bytes)?;
+    Ok(t)
+}
+
 fn take_attachments(state: &AppState, list: &[Attachment], meta: &mut Value) -> Result<()> {
     use base64::Engine;
     if list.is_empty() {
@@ -265,10 +300,16 @@ fn take_attachments(state: &AppState, list: &[Attachment], meta: &mut Value) -> 
     let mut attached = meta["attached"].as_str().unwrap_or("").to_string();
     for a in list {
         let path = a.path.as_deref().map(Path::new);
+        // a file sent by the web page: read through a temporary copy
+        let sent = match &a.data {
+            Some(d) if !d.starts_with("data:image/") => Some(sent_file(state, &a.name, d)?),
+            _ => None,
+        };
+        let path = sent.as_ref().map(|t| t.0.as_path()).or(path);
         let ext = path.and_then(|p| p.extension()).and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let is_image = a.data.as_deref().is_some_and(|d| d.starts_with("data:image/")) || IMAGE_EXT.contains(&ext.as_str());
         if is_image {
-            if !state.info.read().vision {
+            if !can_see(state) {
                 return Err(anyhow!(
                     "The loaded model can't see images. Open Models and press \"Add image support\" on it (a ~1 GB download), then reload it."
                 ));
@@ -1385,6 +1426,15 @@ pub async fn compress_now(app: AppHandle, chat_id: String) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A broken call must not reach the server (it answered 500 to every request of that chat).
+    #[test]
+    fn broken_tool_arguments_are_left_out() {
+        assert_eq!(valid_arguments(&json!("{\"a\":1}")), "{\"a\":1}");
+        for bad in [json!("{\"prompts\":[\"1girl, "), json!(""), json!("[1]"), Value::Null] {
+            assert_eq!(valid_arguments(&bad), "{}");
+        }
+    }
+
     #[test]
     fn clipping_keeps_start_and_end() {
         let s: String = (0..5000).map(|i| format!("line {i}\n")).collect();
@@ -1634,7 +1684,11 @@ mod tests {
         assert_eq!(meta["files"][0]["name"], "notes.md");
 
         // with vision: the image is copied into data/attachments
-        state.info.write().vision = true;
+        {
+            let mut i = state.info.write();
+            i.vision = true;
+            i.state = "ready".into();
+        }
         let pasted = Attachment { name: "Pasted".into(), path: None, data: Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png_bytes))) };
         take_attachments(&state, &[att(&png), pasted], &mut meta).unwrap();
         let images = meta["images"].as_array().unwrap().clone();

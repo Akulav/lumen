@@ -140,7 +140,7 @@ src-tauri/src/
                 icons), theme.rs (AutoNode tokens), projects.rs (sidebar projects, New project dialog, composer folder menu), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server
-  phone.rs      Lumen in a phone's browser (assets/phone.html): `/` + `/lumen/…` on the local API, always with the key
+  phone.rs      Lumen in a phone's browser (assets/web/): `/` + `/lumen/…` on the local API, always with the key
   imagegen.rs   image generation: SDXL catalog + LoRAs, stable-diffusion.cpp sd-server (downloaded per OS/backend),
                 prompt safety check, VRAM handoff with the chat model, job progress (`image_progress` chat events)
   imagesave.rs  where copies of generated images go (`save_to` / the chat's folder / settings.image_dir), file names
@@ -215,6 +215,10 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
 - Images: `UPSCALER` (Real-ESRGAN anime 6B) + a second pass (`hires_params`), Lanczos when the upscaler is missing.
 - The API port speaks http and https (`phone::tls`, own certificate per address in `data/https`); the QR code is https,
   because iPhones refuse plain http.
+- The page (`assets/web`, plain HTML/CSS/JS, embedded: rebuild to see a change; strict CSP, no inline script or style):
+  `/lumen/chats/{id}/live` streams JSON lines (`phone::live`), everything stored comes from `/lumen/chats/{id}` again when
+  `rev` changes. Uploads arrive as `data:` URLs, never as a path. Changes made there reach the window as `chats-changed` /
+  `chat-cut` events. `platform::firewall_allows` reads the firewall rules; the rule itself needs the user's UAC OK.
 - Phone (`phone.rs`): nothing under `/lumen/` without a key, no file contents or thinking, no approvals from the phone.
 - Local API (`api.rs`): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers.
 - Tool file access goes through `tools::resolve` (keeps paths inside the project folder) and `backup()` before writing.

@@ -7,6 +7,21 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-24
+
+### Added
+
+- **Lumen in your browser, rebuilt** for phones and computers: a sidebar (on a phone a drawer you can swipe) with your chats by date, search through titles and messages, rename, pin and delete, projects, and the model to use. Replies are written live, with formatted text, tables, formulas and coloured code to copy. You can edit a question, ask again, turn on Web and Research, send pictures and files (also by paste or drag and drop), and open pictures large with their prompts, to copy, save or share. Light and dark follow the device.
+- **Allow Lumen in the firewall**: Settings → Phone & API says when Windows Firewall blocks your other devices and lets them in with one button (for Lumen only, and only for devices on your network). It also shows when a device last connected, or that it stopped at the certificate warning.
+
+### Fixed
+
+- **The page didn't open on other devices at all** on PCs where Windows Firewall blocks new programs without asking.
+- A tool call that the model wrote only halfway made every later reply in that chat fail.
+- After a picture, the chat model sometimes didn't come back, because the graphics card's memory wasn't free yet. Lumen now waits and tries again.
+- Sending a picture while no model was loaded was refused, even when the model that loads next can see pictures.
+- Switching the page or the local API off and on quickly could say that its port is taken.
+
 ## [1.5.0] - 2026-12-24
 
 ### Added

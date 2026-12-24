@@ -192,9 +192,23 @@ impl Lumen {
         let addr = crate::phone::lan_ip().filter(|_| on);
         let qr = addr.as_ref().filter(|_| self.phone_qr).map(|ip| crate::phone::link(ip, s.api_port, &s.api_key));
         let port = s.api_port;
+        let blocked = on && crate::phone::reachable() == Some(false);
+        let seen = self.st.api_seen.read().clone().map(|(ip, at, ok)| {
+            let min = (crate::state::now_ms() - at) / 60_000;
+            let when = match min {
+                0 => "just now".to_string(),
+                1..=59 => format!("{min} min ago"),
+                _ => format!("{} h ago", min / 60),
+            };
+            if ok {
+                (format!("Connected: {ip}, {when}"), true)
+            } else {
+                (format!("{ip} reached this computer {when}, but stopped at the certificate warning. Accept it there to go on."), false)
+            }
+        });
         widgets::card(t)
-            .child(widgets::section_title(t, "chat", "Lumen on your phone", "Your chats in the phone's browser, answered by this computer"))
-            .child(widgets::switch_row("phone-on", "Use Lumen from your phone", "For devices on your Wi-Fi, with a key. Windows may ask once to let Lumen through the firewall", on, t).on_click(cx.listener(move |me, _, _, cx| {
+            .child(widgets::section_title(t, "chat", "Lumen in your browser", "Your chats on your phone, tablet or another computer, answered by this one"))
+            .child(widgets::switch_row("phone-on", "Use Lumen from other devices", "For devices on your own network, with a key", on, t).on_click(cx.listener(move |me, _, _, cx| {
                 if on {
                     me.settings.api_lan = false;
                     me.phone_qr = false;
@@ -214,6 +228,38 @@ impl Lumen {
             })))
             .when_some(failed, |d, e| d.child(div().w_full().text_size(px(12.5)).text_color(t.bad).child(e)))
             .when(on && addr.is_none(), |d| d.child(div().w_full().text_size(px(12.5)).text_color(t.warn).child("This computer isn't on a network right now.")))
+            .when(on && blocked, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .p(px(14.))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(t.warn)
+                        .child(div().w_full().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).child("Windows Firewall is blocking your other devices"))
+                        .child(div().w_full().text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child("Until Lumen is allowed, the page won't open on them at all. Windows asks for the administrator's OK; the rule is only for Lumen, and only for devices on this network."))
+                        .child(widgets::button("phone-firewall", if self.fw_busy { "Waiting for Windows…" } else { "Allow Lumen in the firewall" }, Kind::Primary, !self.fw_busy, t).on_click(cx.listener(|me, _, _, cx| {
+                            if me.fw_busy {
+                                return;
+                            }
+                            me.fw_busy = true;
+                            me.run(cx, async { tokio::task::spawn_blocking(crate::platform::firewall_allow).await.unwrap_or_else(|e| Err(e.to_string())) }, |me, r, cx| {
+                                me.fw_busy = false;
+                                match r {
+                                    Ok(()) => me.toast("Lumen is allowed. Open the page on your phone again.", false),
+                                    Err(e) => me.toast(e, true),
+                                }
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }))),
+                )
+            })
+            .when_some(seen.filter(|_| on), |d, (text, ok)| d.child(div().w_full().text_size(px(12.5)).text_color(if ok { t.good } else { t.warn }).child(text)))
             .when_some(addr, |d, ip| {
                 let copy = format!("https://{ip}:{port}");
                 d.child(
@@ -236,7 +282,7 @@ impl Lumen {
                         .items_center()
                         .gap(px(16.))
                         .child(code)
-                        .child(div().w(px(320.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera. It signs the phone in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text).child("The first time, the phone warns that the connection isn't private: it doesn't know the certificate this computer made. On an iPhone tap Show Details, then \"visit this website\"; on Android Advanced, then Proceed.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
+                        .child(div().w(px(320.)).flex().flex_col().gap(px(8.)).text_size(px(12.5)).line_height(px(18.)).text_color(t.text2).child(div().w_full().child("Scan it with the phone's camera, or open the address on another computer and type the key from below. The code signs in, so show it only to people who may read your chats.")).child(div().w_full().text_color(t.text).child("The first time, the phone warns that the connection isn't private: it doesn't know the certificate this computer made. On an iPhone tap Show Details, then \"visit this website\"; on Android Advanced, then Proceed.")).child(div().w_full().text_color(t.text3).child("Tip: add the page to the phone's home screen. Away from home, a private network such as Tailscale works with the same page."))),
                 )
             })
     }

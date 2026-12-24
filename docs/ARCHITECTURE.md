@@ -41,7 +41,7 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 | `host.rs` | what the backend used from Tauri, without it: `AppHandle` (shared state + event channel), `Emitter`, `State`, the tokio runtime |
 | `gui/` | the window: `app.rs` (state, events, sidebar, keyboard, toasts), `chat_view.rs`, `models_page.rs`, `settings_page.rs` (+ About), `markdown.rs` (Markdown + LaTeX→Unicode), `select.rs` (selecting text in the conversation), `widgets.rs` (editor with caret, buttons, icons), `theme.rs`, `fit.rs` (does a model fit this PC), `speech.rs` (read aloud), `single_instance.rs` |
 | `api.rs` | the optional local OpenAI-compatible API (a proxy in front of llama-server) |
-| `phone.rs` + `assets/phone.html` | Lumen in a phone's browser, served by `api.rs` under `/` and `/lumen/` (always with the key) |
+| `phone.rs` + `assets/web/` | Lumen in the browser of a phone or another computer, served by `api.rs` under `/` and `/lumen/` (always with the key) |
 | `commands.rs` | what the window asks of the backend (thin wrappers) |
 | `state.rs` | `AppState`, `Settings` (`LumenData/data/settings.json`), paths, logs |
 | `db.rs` | SQLite: projects, chats, messages, chunks, files |

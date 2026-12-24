@@ -139,3 +139,12 @@ impl GpuMemCounter {
         (0, 0, 0.0)
     }
 }
+
+/// Whether a firewall is in the way can't be told without administrator rights here.
+pub fn firewall_allows() -> Option<bool> {
+    None
+}
+
+pub fn firewall_allow() -> Result<(), String> {
+    Err("Allow the port in this system's firewall (for example: sudo ufw allow <port>/tcp).".into())
+}

@@ -372,6 +372,9 @@ pub struct AppState {
     /// The local API server (api.rs): its task and what the window shows about it.
     pub api: Mutex<Option<crate::host::async_runtime::JoinHandle<()>>>,
     pub api_status: RwLock<String>,
+    /// The last other device that reached the API: its address, when, and whether it got through (a phone that
+    /// refuses the certificate doesn't).
+    pub api_seen: RwLock<Option<(String, i64, bool)>>,
 }
 
 impl AppState {
@@ -416,6 +419,7 @@ impl AppState {
             mcp: Default::default(),
             api: Mutex::new(None),
             api_status: RwLock::new(String::new()),
+            api_seen: RwLock::new(None),
         })
     }
 

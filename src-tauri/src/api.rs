@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use crate::host::{AppHandle, Manager};
+use crate::host::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -46,11 +46,20 @@ pub fn restart(app: &AppHandle) {
     let task = crate::host::async_runtime::spawn(async move {
         let state = app.state::<Arc<AppState>>().inner().clone();
         let addr = if lan { format!("0.0.0.0:{port}") } else { format!("127.0.0.1:{port}") };
-        let listener = match TcpListener::bind(&addr).await {
+        // (the server this one replaces may hold the port a moment longer)
+        let mut bound = TcpListener::bind(&addr).await;
+        for _ in 0..10 {
+            if bound.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            bound = TcpListener::bind(&addr).await;
+        }
+        let listener = match bound {
             Ok(l) => l,
             Err(e) => {
                 state.log(format!("[api] can't listen on {addr}: {e}"));
-                *state.api_status.write() = format!("error: port {port} is not free ({e})");
+                *state.api_status.write() = format!("error: port {port} can't be used, another program probably has it. Choose another port below.");
                 return;
             }
         };
@@ -78,21 +87,34 @@ pub fn restart(app: &AppHandle) {
                 if !matches!(tokio::time::timeout(wait, sock.peek(&mut first)).await, Ok(Ok(1))) {
                     return;
                 }
+                let peer_ip = peer.ip();
+                let seen = |ok: bool| {
+                    if !peer_ip.is_loopback() {
+                        *state.api_seen.write() = Some((peer_ip.to_string(), crate::state::now_ms(), ok));
+                        let _ = app.emit("api-seen", json!({}));
+                    }
+                };
                 let done = if first[0] == 22 {
                     let tls = sock.local_addr().map_err(anyhow::Error::from).and_then(|a| crate::phone::tls(&state.paths.data, a.ip()));
                     match tls {
                         // (a phone that refuses the certificate hangs up here, that is no error of ours)
                         Ok(tls) => match tokio::time::timeout(wait, tls.accept(sock)).await {
                             Ok(Ok(mut sock)) => {
+                                seen(true);
                                 let done = handle(&mut sock, &key, &state.local, upstream, models, touch, phone).await;
                                 let _ = sock.shutdown().await;
                                 done
                             }
-                            _ => return,
+                            Ok(Err(e)) => {
+                                seen(false);
+                                return state.log(format!("[api] {peer}: no encrypted connection ({e})"));
+                            }
+                            Err(_) => return,
                         },
                         Err(e) => Err(e),
                     }
                 } else {
+                    seen(true);
                     handle(&mut sock, &key, &state.local, upstream, models, touch, phone).await
                 };
                 if let Err(e) = done {
@@ -200,6 +222,7 @@ fn reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
@@ -227,6 +250,35 @@ fn error_body(msg: &str, kind: &str) -> Value {
     json!({"error": {"message": msg, "type": kind}})
 }
 
+/// A reply that goes on while there is news: one JSON object per line, an empty line now and then. Ends when `next`
+/// says so or the other side hangs up.
+async fn stream<S: Socket>(sock: &mut S, mut next: crate::phone::Next) -> std::io::Result<()> {
+    use crate::phone::Tick;
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").await?;
+    let mut quiet = 0;
+    let mut hung_up = [0u8; 64];
+    loop {
+        let line = match next() {
+            Tick::Line(v) => format!("{v}\n"),
+            Tick::Nothing if quiet >= 100 => "\n".to_string(),
+            Tick::Nothing => String::new(),
+            Tick::End => break,
+        };
+        quiet += 1;
+        if !line.is_empty() {
+            quiet = 0;
+            sock.write_all(format!("{:x}\r\n{line}\r\n", line.len()).as_bytes()).await?;
+            sock.flush().await?;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            _ = sock.read(&mut hung_up) => return Ok(()),
+        }
+    }
+    sock.write_all(b"0\r\n\r\n").await?;
+    sock.flush().await
+}
+
 /// One connection, one request (answered with `Connection: close`).
 async fn handle<S: Socket>(
     sock: &mut S,
@@ -243,8 +295,10 @@ async fn handle<S: Socket>(
         Err(_) => return Ok(()),
     };
     // the phone page: only the page, without any data, so it needs no key
-    if req.method == "GET" && req.path.is_empty() {
-        return Ok(reply_bytes(sock, "text/html; charset=utf-8", crate::phone::PAGE_HEADERS, crate::phone::PAGE.as_bytes()).await?);
+    if req.method == "GET" {
+        if let Some((ctype, body)) = crate::phone::page(&req.path) {
+            return Ok(reply_bytes(sock, ctype, crate::phone::PAGE_HEADERS, body).await?);
+        }
     }
     if !key.is_empty() && req.auth.as_deref() != Some(&format!("Bearer {key}")) {
         return Ok(reply_json(sock, 401, &error_body("missing or wrong API key (Authorization: Bearer <key>)", "authentication_error")).await?);
@@ -255,6 +309,7 @@ async fn handle<S: Socket>(
         }
         match phone(&req.method, path, &req.body) {
             crate::phone::Reply::Json(code, v) => reply_json(sock, code, &v).await?,
+            crate::phone::Reply::Stream(next) => stream(sock, next).await?,
             crate::phone::Reply::File(ctype, b) => reply_bytes(sock, ctype, "Cache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n", &b).await?,
         }
         return Ok(());

@@ -114,6 +114,8 @@ pub struct Lumen {
     pub shown: (Page, Option<String>, Instant),
     pub born: Instant,
     pub phone_qr: bool,
+    /// Windows is asking whether the firewall may let other devices in
+    pub fw_busy: bool,
     pub renaming: Option<Editor>,
     pub editing: Option<(String, Editor)>,
     pub show_reasoning: HashSet<String>,
@@ -217,6 +219,7 @@ impl Lumen {
             shown: (Page::Chat, None, Instant::now()),
             born: Instant::now(),
             phone_qr: false,
+            fw_busy: false,
             renaming: None,
             editing: None,
             show_reasoning: HashSet::new(),
@@ -458,6 +461,25 @@ impl Lumen {
                     }
                 }
                 "show-window" => window.activate_window(),
+                // changed from the web page
+                "chats-changed" => {
+                    self.refresh_lists();
+                    match self.open.as_mut().map(|o| (self.chats.iter().find(|c| c.id == o.chat.id), o)) {
+                        Some((Some(c), o)) => o.chat.title = c.title.clone(),
+                        Some((None, _)) => {
+                            self.open = None;
+                            self.live = None;
+                        }
+                        None => {}
+                    }
+                }
+                "chat-cut" => {
+                    if let Some(o) = self.open.as_mut().filter(|o| ev.payload["chat_id"] == o.chat.id.as_str()) {
+                        let seq = ev.payload["seq"].as_i64().unwrap_or(i64::MAX);
+                        let kept: std::collections::HashSet<String> = self.st.db.messages(&o.chat.id).unwrap_or_default().into_iter().map(|m| m.id).collect();
+                        o.messages.retain(|m| m.seq < seq || kept.contains(&m.id));
+                    }
+                }
                 _ => {}
             }
         }

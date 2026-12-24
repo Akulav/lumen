@@ -291,9 +291,134 @@ impl Drop for GpuMemCounter {
     }
 }
 
+/// What Windows Firewall's rules say about incoming connections to `exe`: Some(false) when one blocks it, Some(true) when
+/// one allows it on every kind of network, None when none names it.
+fn firewall_verdict<'a>(rules: impl Iterator<Item = &'a str>, exe: &str) -> Option<bool> {
+    let mut allowed = None;
+    for r in rules {
+        let (mut on, mut incoming, mut app, mut action, mut tcp, mut profiles) = (false, false, false, "", true, 0);
+        for (k, v) in r.split('|').filter_map(|f| f.split_once('=')) {
+            match k {
+                "Active" => on = v.eq_ignore_ascii_case("true"),
+                "Dir" => incoming = v == "In",
+                "App" => app = v.to_lowercase() == exe.to_lowercase(),
+                "Action" => action = v,
+                "Protocol" => tcp = v == "6",
+                "Profile" => profiles += 1,
+                _ => {}
+            }
+        }
+        if !(on && incoming && app && tcp) {
+            continue;
+        }
+        if action == "Block" {
+            return Some(false);
+        }
+        if action == "Allow" && matches!(profiles, 0 | 3) {
+            allowed = Some(true);
+        }
+    }
+    allowed
+}
+
+/// Reads the firewall's rules (any user may). Without a rule for Lumen, Windows drops what comes in, and on many PCs it
+/// doesn't even ask.
+pub fn firewall_allows() -> Option<bool> {
+    let exe = std::env::current_exe().ok()?;
+    Some(firewall_verdict(firewall_rules()?.iter().map(String::as_str), &exe.to_string_lossy()).unwrap_or(false))
+}
+
+fn firewall_blocked() -> bool {
+    let exe = std::env::current_exe().unwrap_or_default();
+    firewall_rules().is_some_and(|r| firewall_verdict(r.iter().map(String::as_str), &exe.to_string_lossy()) == Some(false))
+}
+
+fn firewall_rules() -> Option<Vec<String>> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::*;
+    let mut rules: Vec<String> = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        let path = w!("SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules");
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        let (mut name, mut data) = (vec![0u16; 1024], vec![0u8; 32 * 1024]);
+        for i in 0.. {
+            let (mut n, mut d) = (name.len() as u32, data.len() as u32);
+            let r = RegEnumValueW(key, i, PWSTR(name.as_mut_ptr()), &mut n, None, None, Some(data.as_mut_ptr()), Some(&mut d));
+            if r == windows::Win32::Foundation::ERROR_MORE_DATA {
+                continue; // (one far longer than any of ours)
+            }
+            if r != ERROR_SUCCESS {
+                break;
+            }
+            let text: Vec<u16> = data[..d as usize].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect();
+            rules.push(String::from_utf16_lossy(&text));
+        }
+        let _ = RegCloseKey(key);
+    }
+    Some(rules)
+}
+
+/// Adds the firewall rule that lets devices on the local network reach this program. Windows asks for the
+/// administrator's OK first. Waits until it is done: not on the UI thread.
+pub fn firewall_allow() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    // (a "block" rule wins over any "allow": it goes first, with a question of its own)
+    if firewall_blocked() {
+        elevated("netsh.exe", &format!("advfirewall firewall delete rule name=all dir=in program=\"{exe}\""))?;
+    }
+    match elevated("netsh.exe", &format!("advfirewall firewall add rule name=\"Lumen (devices on your network)\" dir=in action=allow program=\"{exe}\" protocol=TCP remoteip=localsubnet profile=any"))? {
+        0 => Ok(()),
+        c => Err(format!("Windows didn't accept the firewall rule (code {c})")),
+    }
+}
+
+/// Runs a program as administrator and returns its exit code.
+fn elevated(program: &str, args: &str) -> Result<u32, String> {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let (file, args) = (wide(&format!("{system}\\System32\\{program}")), wide(args));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: 0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|_| "Windows didn't get the administrator's OK, so nothing was changed.".to_string())?;
+        WaitForSingleObject(info.hProcess, 60_000);
+        let mut code = 1;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        Ok(code)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_rules_for_this_program() {
+        let exe = "E:\\Apps\\Lumen\\lumen.exe";
+        let rule = |s: &str| format!("v2.33|Active=TRUE|Dir=In|{s}|App=E:\\apps\\lumen\\Lumen.exe|Name=Lumen|");
+        let v = |r: &[String]| firewall_verdict(r.iter().map(String::as_str), exe);
+        assert_eq!(v(&["v2.33|Active=TRUE|Dir=In|Action=Allow|App=C:\\other.exe|".into()]), None);
+        assert_eq!(v(&[rule("Action=Allow|Protocol=6")]), Some(true));
+        assert_eq!(v(&[rule("Action=Allow|Profile=Domain|Profile=Private|Profile=Public")]), Some(true));
+        assert_eq!(v(&[rule("Action=Allow|Profile=Private")]), None, "not on a public network");
+        assert_eq!(v(&[rule("Action=Allow"), rule("Action=Block|Protocol=6")]), Some(false));
+        assert_eq!(v(&[rule("Action=Allow|Protocol=17")]), None);
+        assert!(firewall_rules().is_some_and(|r| r.len() > 10), "readable without administrator rights");
+    }
 
     #[test]
     fn picks_the_right_icon_size() {

@@ -411,14 +411,19 @@ pub async fn start_llm_with(app: &AppHandle, model_file: &str, min_ctx: u32) -> 
                 let _ = child.start_kill();
                 // Another program (a game, a second model) took VRAM after --fit measured it, or the chosen
                 // context size is more than the card holds, so the KV cache didn't fit: once, try again with a
-                // small context (the later --ctx-size wins).
-                if attempt == 0 && (ctx_asked == 0 || ctx_asked > RETRY_CTX) && is_out_of_memory(&e.to_string()) {
+                // small context (the later --ctx-size wins), then once more after a longer wait.
+                if attempt < 2 && is_out_of_memory(&e.to_string()) {
                     attempt += 1;
                     let _ = child.wait().await;
-                    state.log("[lumen] out of VRAM while loading: retrying with an 8k context".to_string());
-                    args.push("--ctx-size".into());
-                    args.push(RETRY_CTX.to_string());
+                    state.log(format!("[lumen] out of memory while loading: try {} with an 8k context", attempt + 1));
+                    if attempt == 1 && (ctx_asked == 0 || ctx_asked > RETRY_CTX) {
+                        args.push("--ctx-size".into());
+                        args.push(RETRY_CTX.to_string());
+                    }
                     set_status(app, |i| i.message = "Short of VRAM (another program uses it): retrying with a smaller context…".into());
+                    // (the driver gives the memory of a program that just ended back a moment later: right after a
+                    // picture both tries used to fail within seconds)
+                    tokio::time::sleep(std::time::Duration::from_secs(if attempt == 1 { 2 } else { 8 })).await;
                     continue;
                 }
                 set_status(app, |i| {

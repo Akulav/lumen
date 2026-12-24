@@ -55,6 +55,11 @@ pub struct Message {
 }
 
 impl Db {
+    /// Grows with every change to the database (the web page asks for a chat again when it did).
+    pub fn changes(&self) -> u64 {
+        self.0.lock().total_changes()
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;

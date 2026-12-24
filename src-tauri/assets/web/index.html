@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f6fa">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0a0c11">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex">
+<title>Lumen</title>
+<link rel="icon" href="/logo.png">
+<link rel="apple-touch-icon" href="/logo.png">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<form id="connect" hidden>
+  <img src="/logo.png" alt="" width="56" height="56">
+  <h1>Connect to Lumen</h1>
+  <p id="why">On the computer that runs Lumen, open Settings, then Phone &amp; API. Scan the QR code, or type the API key shown there.</p>
+  <label for="key">API key</label>
+  <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+  <button class="primary">Connect</button>
+</form>
+<div id="app" hidden>
+  <div id="scrim"></div>
+  <nav id="side" aria-label="Chats">
+    <div class="brand"><img src="/logo.png" alt="" width="30" height="30"><b>Lumen</b><button class="ib" id="hide" aria-label="Hide the sidebar" data-i="side"></button></div>
+    <button class="primary new" id="new"><i data-i="plus"></i>New chat</button>
+    <label class="find"><i data-i="search"></i><input id="find" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off"></label>
+    <div id="chats"></div>
+    <button id="engine" aria-haspopup="dialog"><span class="led" id="led"></span><span class="two"><b id="model"></b><small id="status" role="status"></small></span><i data-i="updown"></i></button>
+  </nav>
+  <main id="main">
+    <header>
+      <button class="ib" id="menu" aria-label="Show chats" data-i="side"></button>
+      <div class="two"><h1 id="title"></h1><small id="sub"></small></div>
+      <button class="ib" id="new2" aria-label="New chat" data-i="edit"></button>
+      <button class="ib" id="more" aria-label="Chat options" aria-haspopup="dialog" data-i="more"></button>
+    </header>
+    <div id="offline" role="status" hidden><span class="spin"></span><span>Can’t reach the computer. Trying again…</span></div>
+    <div id="scroll" tabindex="-1"><div id="items"></div></div>
+    <div id="hello"><img src="/logo.png" alt="" width="60" height="60"><h2>What can I help with?</h2></div>
+    <button id="jump" hidden>Jump to the latest<i data-i="down"></i></button>
+    <form id="composer">
+      <div id="files" hidden></div>
+      <textarea id="text" rows="1" placeholder="Message Lumen" aria-label="Message" enterkeyhint="enter"></textarea>
+      <div class="tools">
+        <button type="button" class="ib" id="attach" aria-label="Attach pictures or files" data-i="clip"></button>
+        <input type="file" id="pick" multiple hidden>
+        <button type="button" class="pill" id="think" aria-pressed="true"><i data-i="brain"></i><span>Think</span></button>
+        <button type="button" class="pill" id="web" aria-pressed="false"><i data-i="globe"></i><span>Web</span></button>
+        <button type="button" class="pill" id="research" aria-pressed="false"><i data-i="telescope"></i><span>Research</span></button>
+        <button type="button" class="pill" id="project" aria-haspopup="dialog" hidden><i data-i="folder"></i><span></span></button>
+        <span class="gap"></span>
+        <button type="button" class="go stop" id="stop" aria-label="Stop the reply" data-i="stop" hidden></button>
+        <button class="go" id="send" aria-label="Send" data-i="send" disabled></button>
+      </div>
+    </form>
+  </main>
+</div>
+<dialog id="sheet"></dialog>
+<dialog id="viewer" aria-label="Picture"></dialog>
+<div id="toast" role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>

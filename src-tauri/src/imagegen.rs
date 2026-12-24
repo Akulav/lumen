@@ -588,6 +588,11 @@ pub struct Generated {
 /// show while the rest are made.
 fn progress(app: &AppHandle, chat_id: &str, call_id: &str, label: &str, frac: Option<f32>, done: &[Image]) {
     let files: Vec<&str> = done.iter().map(|i| i.file.as_str()).collect();
+    // (the web page reads the running tool from here)
+    if let Some(t) = app.state::<Arc<AppState>>().live.lock().get_mut(chat_id).and_then(|l| l.tool.as_mut()) {
+        t["label"] = json!(label);
+        t["frac"] = json!(frac);
+    }
     crate::chat::emit(app, chat_id, "image_progress", json!({"call_id": call_id, "label": label, "frac": frac, "done": files}));
 }
 

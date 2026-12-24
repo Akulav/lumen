@@ -79,7 +79,7 @@ Every release also has `lumen-X.Y.Z-SHA256SUMS.txt`, so you can check your downl
 - **You choose the install folder** once; Lumen, your models and chats live there.
 - **One-click updates** of Lumen and llama.cpp from GitHub, verified with SHA-256, into the same folder.
 - The engine stops with Lumen, even if Lumen crashes. Idle unload frees the VRAM.
-- **On your phone**: scan a QR code (Settings → Phone & API) and your chats open in the phone's browser over your Wi-Fi.
+- **On your phone or another computer**: scan a QR code (Settings → Phone & API) and your chats open in the browser over your own network.
 - A native window drawn on the GPU (GPUI) with the system's own title bar: no browser engine inside.
 
 </td>
