@@ -114,6 +114,8 @@ pub struct Settings {
     /// fraction of the context window that triggers compression
     pub compress_at: f32,
     pub semantic_search: bool,
+    /// The model writes a line about project files that don't say what they are, while it is idle (map.rs).
+    pub describe_files: bool,
     /// Load the last model when Lumen starts. Off by default: the model loads with the first message (or from
     /// Models). Replaces `autoload_model` (on by default before 0.21), so older settings files start with it off.
     pub load_model_at_start: bool,
@@ -246,6 +248,7 @@ impl Default for Settings {
             thinking: true,
             compress_at: 0.72,
             semantic_search: true,
+            describe_files: true,
             load_model_at_start: false,
             idle_unload_min: 30,
             check_updates: true,
@@ -332,6 +335,25 @@ pub struct LiveReply {
     pub tool: Option<serde_json::Value>,
 }
 
+/// A tool call that waits for the user: what it would run, and where the answer goes ("allow", "always", "deny").
+pub struct Approval {
+    pub chat_id: String,
+    /// "git", "run" or "mcp:<server>": what "always" covers
+    pub scope: String,
+    pub command: String,
+    pub cwd: String,
+    pub answer: tokio::sync::oneshot::Sender<String>,
+}
+
+impl Approval {
+    pub fn question(&self) -> String {
+        match self.scope.strip_prefix("mcp:") {
+            Some(server) => format!("The model wants to use {server}"),
+            None => "The model wants to run a command".into(),
+        }
+    }
+}
+
 pub struct AppState {
     pub paths: Paths,
     pub db: Db,
@@ -348,7 +370,14 @@ pub struct AppState {
     /// Chats named from their first message, waiting for the model's title after the reply.
     pub provisional_titles: Mutex<std::collections::HashSet<String>>,
     pub indexes: Mutex<HashMap<String, Arc<ProjectIndex>>>,
+    /// Projects being indexed; true once the files are read and only their vectors are missing.
     pub indexing: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Project maps (map.rs), and the text of the map each chat works with, with what it was made for.
+    pub maps: Mutex<HashMap<String, Arc<crate::map::ProjectMap>>>,
+    pub chat_maps: Mutex<HashMap<String, (String, String)>>,
+    /// The project whose files the model describes when it is idle, and whether it is at it.
+    pub map_wanted: Mutex<Option<String>>,
+    pub map_busy: AtomicBool,
     pub http: reqwest::Client,
     /// For Lumen's own llama-servers: sends `api_key` (they refuse requests without it, so a web page or
     /// another program can't use the model through the local port).
@@ -364,7 +393,7 @@ pub struct AppState {
     pub updates: RwLock<UpdateInfo>,
     pub quitting: AtomicBool,
     /// Tool calls that wait for the user to allow a process (git, checks): confirm id → answer.
-    pub approvals: Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>,
+    pub approvals: Mutex<HashMap<String, Approval>>,
     /// Per chat, the process scopes ("git", "run") the user allowed for the rest of the session.
     pub allowed_tools: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// Connected MCP servers and their tools.
@@ -407,6 +436,10 @@ impl AppState {
             provisional_titles: Mutex::new(Default::default()),
             indexes: Mutex::new(HashMap::new()),
             indexing: Mutex::new(HashMap::new()),
+            maps: Mutex::new(HashMap::new()),
+            chat_maps: Mutex::new(HashMap::new()),
+            map_wanted: Mutex::new(None),
+            map_busy: AtomicBool::new(false),
             http,
             local,
             api_key,

@@ -508,7 +508,7 @@ Lumen's page for phones and other computers uses `/lumen/…` to work with your 
 that also appears in Lumen's window. It isn't part of the OpenAI protocol and may change between versions. It
 **always** needs a key: without one in Settings, everything is `403`.
 
-File contents, tool results and the thinking text are never sent, and commands can't be approved from here.
+File contents, tool results and the thinking text are never sent. A command that waits for your OK is shown and can be [answered](#commands-that-wait-for-your-ok).
 
 | Method | Path | Body | Answer |
 |---|---|---|---|
@@ -520,6 +520,7 @@ File contents, tool results and the thinking text are never sent, and commands c
 | `GET` | `/lumen/chats/{id}/live` | | A stream of changes, see below |
 | `POST` | `/lumen/chats/{id}/send` | `{"text", "think"?, "web"?, "research"?, "files"?}` | Sends a message. It waits in line when a reply is running |
 | `POST` | `/lumen/chats/{id}/again` | `{"message"?, "text"?, "think"?, "web"?}` | Asks a question again (`message`: its id, otherwise the last one), with a new `text` if given. **Deletes what came after it** |
+| `POST` | `/lumen/chats/{id}/confirm` | `{"ask", "decision"}` | Answers a command that waits for your OK, see below |
 | `POST` | `/lumen/chats/{id}/stop` | | Stops the reply |
 | `POST` | `/lumen/chats/{id}/rename` | `{"title"}` | Up to 120 characters |
 | `POST` | `/lumen/chats/{id}/pin` | `{"pinned"}` | |
@@ -531,7 +532,7 @@ Requests that only do something answer `{"ok": true}`. A chat that is gone answe
 **`files`** is a list of up to 10 `{"name": "notes.txt", "data": "data:text/plain;base64,…"}`. A path on the computer is not accepted.
 
 **A chat** has `id`, `title`, `pinned`, `project`, `busy`, `queued` (texts waiting in line), `used` and `room` (tokens of
-the context) and `items`. Each item has a kind, `k`:
+the context), `ask` (a command that waits for your OK, or `null`) and `items`. Each item has a kind, `k`:
 
 | `k` | Holds |
 |---|---|
@@ -553,12 +554,37 @@ the context) and `items`. Each item has a kind, `k`:
 |---|---|
 | `rev` | Changed: something was stored, get the chat again |
 | `busy` | A reply is running |
-| `asks` | A command waits for your OK on the computer |
+| `asks`, `ask` | A command waits for your OK, and which one (see below) |
 | `loading` | The model is loading |
 | `thinking`, `tool` | What the reply is doing; `tool` has `name`, `label` and `frac` (0 to 1) |
 | `reply`, `start`, `add` | The reply being written: its id, that it starts from the beginning, and the next piece of text |
 
 The stream ends when the key changes or the API is turned off.
+
+### Commands that wait for your OK
+
+In a project, the model asks before it runs a command, git or a tool of an MCP server. The reply waits until someone answers, in
+Lumen's window or here. In `/lumen/state`, `asks` is `true` for a chat that waits; the chat itself and its live stream have `ask`:
+
+```json
+{"id": "d0b4…", "text": "The model wants to run a command", "command": "npm test", "folder": "shop"}
+```
+
+Answer with its `id` and a decision:
+
+```bash
+curl http://127.0.0.1:1235/lumen/chats/CHAT_ID/confirm -H "Authorization: Bearer YOUR_KEY" \
+  -H "Content-Type: application/json" -d '{"ask": "d0b4…", "decision": "allow"}'
+```
+
+| `decision` | Does |
+|---|---|
+| `allow` | Runs it this once |
+| `always` | Runs it, and everything of its kind (commands, git, or that MCP server) in this chat until Lumen closes |
+| `deny` | Doesn't run it; the model goes on without it |
+
+`409` means the question is no longer waiting: it was answered already, or the reply was stopped. **Read the command before you
+allow it**: it runs on the computer with your rights.
 
 ```python
 import json, urllib.request
@@ -604,9 +630,10 @@ First look at **Last request** in Settings → Phone & API. Every request is als
 ## Security
 
 - Off by default. When on, only this computer can connect until you allow other devices, which needs a key.
-- Use a long, random key. Whoever has it can use your models and, through `/lumen/`, **read, write and delete your chats**.
+- Use a long, random key. Whoever has it can use your models and, through `/lumen/`, **read, write and delete your chats** and
+  **allow commands** the model wants to run in a project.
 - With `http://`, others on the same network could read the key and the messages. Use it at home, not on public Wi-Fi, or
   go through a private network such as Tailscale, which encrypts it.
 - Never open the port to the internet.
-- Programs can't change Lumen's settings, approve commands or name a file on your computer. In a chat inside a project, a
+- Programs can't change Lumen's settings or name a file on your computer. In a chat inside a project, a
   message sent through `/lumen/` can still make the model read and change that project's files, as in the window.

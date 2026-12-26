@@ -854,7 +854,8 @@ impl Lumen {
                         stats["stats"]["chunks"].as_i64().unwrap_or(0),
                         if indexing { " · indexing…" } else { "" }
                     );
-                    let (pid1, pid2, folder) = (p.id.clone(), p.id.clone(), p.folder.clone());
+                    let (pid1, pid2, pid3, folder) = (p.id.clone(), p.id.clone(), p.id.clone(), p.folder.clone());
+                    let map = self.project_map.as_ref().filter(|m| m.0 == p.id).map(|m| render_map(&m.1, i, t));
                     let editor = self.project_edits.iter().find(|(id, _)| *id == p.id).map(|(_, e)| self.boxed(e, ("proj-ins", i), window));
                     card = card.child(
                         div()
@@ -874,6 +875,12 @@ impl Lumen {
                                     .child(widgets::icon_button(("proj-open", i), "folder", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Open the folder".into()], t.dark)).on_click(move |_, _, _| {
                                         let _ = commands::open_path(folder.clone());
                                     }))
+                                    .child(widgets::icon_button(("proj-map", i), "layers", "Map", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["What the model knows about this project".into(), "before it opens a file".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
+                                        if me.project_map.take().is_none_or(|m| m.0 != pid3) {
+                                            me.load_map(pid3.clone(), cx);
+                                        }
+                                        cx.notify();
+                                    })))
                                     .child(widgets::icon_button(("proj-reindex", i), "refresh", "", Kind::Ghost, !indexing, t).tooltip(widgets::tip(vec!["Index again".into(), "After big changes made outside Lumen".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
                                         commands::reindex_project(me.app.clone(), pid1.clone());
                                         me.toast("Indexing the project again…", false);
@@ -888,6 +895,7 @@ impl Lumen {
                                         cx.notify();
                                     }))),
                             )
+                            .children(map)
                             .children(editor),
                     );
                 }
@@ -895,6 +903,7 @@ impl Lumen {
                     widgets::card(t)
                         .child(widgets::section_title(t, "search", "Finding files", "How the model looks through a project"))
                         .child(switch!("semantic", semantic_search, "Semantic search", "Embeddings on the CPU help the model find relevant files (a small extra model)"))
+                        .child(switch!("describe", describe_files, "Describe files", "While the model is idle it writes a line about files that don't say what they are, for the project map"))
                         .into_any_element(),
                     card.into_any_element(),
                 ]
@@ -1149,4 +1158,45 @@ fn qr_code(text: &str) -> Option<gpui::Div> {
         )
         .size(px(n as f32 * cell)),
     ))
+}
+
+impl Lumen {
+    pub fn load_map(&mut self, pid: String, cx: &mut Context<Self>) {
+        let (app, id) = (self.app.clone(), pid.clone());
+        self.run(cx, async move { crate::map::show(app, id).await }, move |me, r, _| match r {
+            Ok(v) => me.project_map = Some((pid, v)),
+            Err(e) => me.toast(e, true),
+        });
+    }
+}
+
+/// The project map as the model gets it.
+fn render_map(v: &serde_json::Value, i: usize, t: super::theme::Theme) -> impl IntoElement {
+    let (done, todo) = (v["described"].as_u64().unwrap_or(0), v["todo"].as_u64().unwrap_or(0));
+    let mut line = format!("About {} tokens", v["tokens"].as_u64().unwrap_or(0));
+    if done > 0 {
+        line.push_str(&format!(" · {done} files described by the model"));
+    }
+    if todo > 0 {
+        line.push_str(&format!(" · {todo} to describe when it is idle"));
+    }
+    let lines: Vec<String> = v["text"].as_str().unwrap_or("").lines().map(str::to_string).collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(11.5)).text_color(t.text3).child(line))
+        .child(
+            div()
+                .id(("proj-map-text", i))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .p(px(10.))
+                .rounded(px(8.))
+                .bg(t.code_bg)
+                .font_family(super::theme::MONO)
+                .text_size(px(11.5))
+                .text_color(t.text2)
+                .children(lines.into_iter().map(|l| div().pl(px(if l.starts_with("  ") { 14. } else { 0. })).child(l.trim_start().to_string()))),
+        )
 }

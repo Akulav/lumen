@@ -151,12 +151,12 @@ pub fn grep(folder: &str, a: &GrepArgs) -> Result<(String, Value)> {
 
 // ------------------------------------------------------------------ outline / symbols
 
-fn ext_of(p: &Path) -> String {
+pub fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
 /// Definition-line regex per language family (heuristic, no parser).
-fn def_regex(ext: &str) -> &'static Regex {
+pub fn def_regex(ext: &str) -> &'static Regex {
     static RS: OnceLock<Regex> = OnceLock::new();
     static JS: OnceLock<Regex> = OnceLock::new();
     static PY: OnceLock<Regex> = OnceLock::new();
@@ -405,7 +405,8 @@ pub async fn confirm(app: &AppHandle, chat_id: &str, call_id: &str, scope: &str,
     }
     let id = new_id();
     let (tx, mut rx) = tokio::sync::oneshot::channel::<String>();
-    state.approvals.lock().insert(id.clone(), tx);
+    let ask = crate::state::Approval { chat_id: chat_id.into(), scope: scope.into(), command: command.into(), cwd: cwd.into(), answer: tx };
+    state.approvals.lock().insert(id.clone(), ask);
     crate::chat::emit(app, chat_id, "tool_confirm", json!({"id": id, "call_id": call_id, "scope": scope, "command": command, "cwd": cwd}));
     let decision = loop {
         tokio::select! {

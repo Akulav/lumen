@@ -174,6 +174,10 @@ function build(x){
   if(x.k==='note')return h('div.it.note',null,x.text);
   if(x.k==='research'){const run=x.state==='running',pc=Math.round((x.progress||0)*100);return h('div.it.work'+(run?'.now':''),null,run?h('span.pulse'):ic('telescope'),run?(x.step||'Researching')+' · '+pc+'%':x.state==='done'?'Researched'+(x.sources?' · '+x.sources+(x.sources===1?' source':' sources'):''):'The research stopped',run?bar(pc/100):null)}
   if(x.k==='now'){const t=h('time');const e=h('div.it.work.now',{},h('span.pulse'),h('span',null,x.text),t,x.frac!=null?bar(x.frac):null);e._time=t;return e}
+  if(x.k==='ask'){
+    const say=(text,decision,cls)=>h('button.'+cls,{type:'button',onclick:async e=>{const all=e.currentTarget.parentNode.querySelectorAll('button');all.forEach(b=>b.disabled=true);try{await post('chats/'+open+'/confirm',{ask:x.id,decision})}catch(err){oops(err);all.forEach(b=>b.disabled=false)}}},text);
+    return h('div.it.ask',{role:'group',aria:{label:x.text}},h('b',null,x.text),h('pre',null,x.command),x.folder?h('small',null,'in the folder '+x.folder):null,h('div.row',null,say('Allow once','allow','primary'),say('Always in this chat','always','plain'),say('Deny','deny','plain')));
+  }
   // steps: one quiet line, the list on demand
   const n=x.tools.length,label=[x.secs?'Thought for '+took(x.secs):n?'':'Thought about it',n===1?tool(x.tools[0]):n?n+' steps':''].filter(Boolean).join(' · ');
   if(n<2)return h('div.it.work',null,ic(n?'check':'brain'),label);
@@ -189,8 +193,9 @@ function draw(){
   if(chat.sent)all.push(...chat.sent);
   if((busy||l.held)&&l.text&&!stored)all.push({k:'text',text:l.text,live:true});
   const researching=all.some(x=>x.k==='research'&&x.state==='running');
-  if(busy&&!researching&&(!l.text||stored||l.tool)){
-    const t=l.tool;all.push({k:'now',text:l.asks?'Waiting for your OK on the computer':t?(t.label||DOING[t.name]||tool(t.name).replace(/^Used /,'Using ')):l.loading?'Loading the model':l.thinking?'Thinking':'Working',frac:t?t.frac:null});
+  if(busy&&l.ask)all.push({k:'ask',...l.ask});
+  else if(busy&&!researching&&(!l.text||stored||l.tool)){
+    const t=l.tool;all.push({k:'now',text:t?(t.label||DOING[t.name]||tool(t.name).replace(/^Used /,'Using ')):l.loading?'Loading the model':l.thinking?'Thinking':'Working',frac:t?t.frac:null});
   }
   for(const q of chat.queued)all.push({k:'wait',text:q});
   const box=$('items'),was=shown;shown=all.map(x=>[x.k,JSON.stringify(x)]);
@@ -296,7 +301,7 @@ function sidebar(){
   const box=$('chats'),top=box.scrollTop,out=[];let last='';
   for(const c of list){
     const g=c.pinned?'Pinned':group(c.updated);if(g!==last){out.push(h('h2',null,g));last=g}
-    const row=h('div.chat'+(c.id===open?'.on':''),null,h('a',{href:'#chat='+c.id,title:c.title,onclick:e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();go(c.id)}},h('span',null,c.title),c.busy?h('span.dot',{title:'Answering'}):names[c.project]?h('small',null,names[c.project]):null),ib('more','Options for '+c.title,e=>chatMenu(e.currentTarget,c)));
+    const row=h('div.chat'+(c.id===open?'.on':''),null,h('a',{href:'#chat='+c.id,title:c.title,onclick:e=>{if(e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();go(c.id)}},h('span',null,c.title),c.asks?h('small.asks',null,'Needs your OK'):c.busy?h('span.dot',{title:'Answering'}):names[c.project]?h('small',null,names[c.project]):null),ib('more','Options for '+c.title,e=>chatMenu(e.currentTarget,c)));
     if(c.id===open)row.firstChild.setAttribute('aria-current','page');out.push(row);
   }
   if(!list.length)out.push(h('div.none',null,q?'No chat matches “'+$('find').value.trim()+'”':'Your chats will show up here'));

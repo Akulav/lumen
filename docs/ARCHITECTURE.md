@@ -54,7 +54,8 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 | `tools.rs` | model tools: project files (sandboxed), web, calculator, dispatch to `codetools` and `mcp` |
 | `codetools.rs` | grep, outline, symbols, compare, git, `run_command` with confirmation |
 | `audit.rs` | whole-codebase review in batches |
-| `rag.rs` | chunking, BM25, embeddings, rank fusion, incremental index |
+| `rag.rs` | chunking (at functions and classes), BM25, embeddings, rank fusion, incremental index, brought up to date with every message |
+| `map.rs` | the project map in the system prompt: what each file is for, main definitions, who uses it; descriptions by the idle model |
 | `research.rs` | deep research: plan → search → read → reflect → cited report |
 | `web.rs` | search through official APIs, page text extraction |
 | `mcp.rs` | MCP client: config parsing, stdio and Streamable HTTP transports, tool listing and calls |
@@ -88,7 +89,7 @@ adopted by a Windows job object, so nothing outlives Lumen, even after a crash.
 3. `llm.rs` streams the answer; tokens reach the window as `chat-event` (`delta`, `progress`…) through the
    `host::Event` channel, which the window awaits (no polling).
 4. Tool calls run through `tools::run`. Changes to files get a backup first and show as diff cards with **Undo**;
-   processes and MCP tools wait for the user's answer (`tool_confirm` → `confirm_tool`).
+   processes and MCP tools wait for the user's answer (`tool_confirm` → `confirm_tool`), in the window or on the phone page.
 5. The loop ends with a text answer (at most 40 rounds; a last round without tools forces one).
 6. A turn that fails is stored in the chat as an `event` message with the reason.
 

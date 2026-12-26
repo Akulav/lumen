@@ -156,7 +156,8 @@ src-tauri/src/
   tools.rs      model tools: project files (sandboxed, backups for undo), web tools
   codetools.rs  grep/outline/find_symbol/compare, git, run_command (confirmed by the user), process runner
   audit.rs      audit_code (whole codebase in batches); calc.rs calculate + current_datetime
-  rag.rs        chunking, BM25 (diacritics-folded, camelCase split), embeddings, RRF fusion, incremental index
+  rag.rs        chunking (at functions), BM25 (diacritics-folded, camelCase split), embeddings, RRF fusion, incremental index, `freshen` per message
+  map.rs        the project map for the system prompt (own comments, definitions, who uses what), file descriptions by the idle model
   research.rs   deep research: plan → search → read → reflect (≤3 rounds) → cited report
   web.rs        search via APIs (DuckDuckGo instant answers + Wikipedia, Brave, Tavily, SearXNG), page extraction
   extract.rs    text from code/text/PDF/DOCX; prompts.rs every system prompt
@@ -186,6 +187,9 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   handed back on the UI thread). Never block the UI thread on the network. Markdown blocks are cached per message id.
 - Prompt-cache friendliness: keep the system prompt and old messages byte-stable; per-message RAG context is stored in
   `meta.prompt_content` and re-sent identically.
+- Project map (`map.rs`): `prepare` fixes a chat's map at the start of a turn and keeps it byte-stable while the model stays loaded
+  (renewed only by a compression); `for_chat` puts it in the system prompt. Descriptions (`notes` table) are written by `idle` only
+  when nothing uses the model, and never when the last chat is big (they would push it out of the prompt cache).
 - Hardware-aware recommendations: `runtime::detect_hardware` (devices from `--list-devices`: discrete / integrated /
   software) + installed RAM fill `LlmInfo`; `gui/fit.rs` `model_fit` / `recommend` pick from the catalog (keep it
   ordered best quality first). A fresh install has `backend: "auto"`, resolved at the first start by `runtime::auto_backend`.
@@ -219,7 +223,8 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   `/lumen/chats/{id}/live` streams JSON lines (`phone::live`), everything stored comes from `/lumen/chats/{id}` again when
   `rev` changes. Uploads arrive as `data:` URLs, never as a path. Changes made there reach the window as `chats-changed` /
   `chat-cut` events. `platform::firewall_allows` reads the firewall rules; the rule itself needs the user's UAC OK.
-- Phone (`phone.rs`): nothing under `/lumen/` without a key, no file contents or thinking, no approvals from the phone.
+- Phone (`phone.rs`): nothing under `/lumen/` without a key, no file contents or thinking. Commands waiting for an OK are
+  shown and answered there (`asking` / `answer`, the owner asked for it): only by the question's id, in its own chat, once.
 - Local API (`api.rs`, documented in `docs/LOCAL_API.md`: update it with every change; its examples are meant to run as written): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers. `ensure_model`
   loads the model an app names, never while a reply runs (`in_use` / `generations`); apps get the `http://` address (they refuse
   our certificate); every request is logged (`[api] ip GET /v1/models -> 200`) and shown in Settings (`api_last`).

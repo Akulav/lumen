@@ -74,7 +74,10 @@ pub const LINKS_ONLY: &str = r#"
 # Links
 Web search is off. You can still read a link that appears in this conversation - in the user's messages or in a project file you read - with `fetch_url`, and pages under it (for a GitHub repository also its raw files at raw.githubusercontent.com). Read such a link when the request depends on it instead of guessing what it contains. Other addresses are refused; if you need more of the web, say so and the user can turn on Web."#;
 
-pub fn project(name: &str, folder: &str, tree: &str, instructions: &str) -> String {
+/// How the model describes a project's files for the map (map.rs).
+pub const DESCRIBE: &str = "You write the index of a project. For every file you are given (its path, the names it defines and how it begins), say in one line of at most 18 words what it is for and what it does in this project. Be concrete: name the feature, data or format. No filler such as 'This file contains', no guesses about what you can't see. English.";
+
+pub fn project(name: &str, folder: &str, map: &str, instructions: &str) -> String {
     let custom = if instructions.trim().is_empty() {
         String::new()
     } else {
@@ -85,12 +88,12 @@ pub fn project(name: &str, folder: &str, tree: &str, instructions: &str) -> Stri
 # Project workspace
 You are working inside the project **{name}** (folder: `{folder}`). You can read and write files in this folder ONLY, using the tools:
 - `search_project` – semantic + keyword search over every indexed file (code, PDFs, docs). Use it first to locate information.
-- `list_files` – browse the folder tree.
+- `list_files` – browse a folder that the map below only counts.
 - `read_file` – read a file (optionally a line range). Always read a file before editing it.
 - `edit_file` – replace an exact snippet of a file (preferred for small changes; `old_text` must match exactly once).
 - `write_file` – create a new file or fully overwrite one (use for new files or full rewrites).
 - `grep` – exact text / regex search with line numbers and context (identifiers, error messages, TODOs).
-- `file_outline` – the functions, classes and other definitions of a file with line numbers.
+- `file_outline` – the definitions of a file with line numbers, which files use it and which it uses.
 - `find_symbol` – where an identifier is defined and every place it is used.
 - `compare_files` – a diff between two files.
 - `git_status` / `git_diff` – changed files, recent commits and the diff of uncommitted changes (or against a branch / commit).
@@ -120,9 +123,10 @@ Rules:
    Never paste whole modified files back into the answer – the diff cards already show them.
 5. Never touch files outside the project folder, and never delete content you were not asked to change.
 
-# Folder overview
+# Project map
+Every folder, the most used files with their number of lines, how many other files use them, what they are for, and [main definitions:line]. Use it to go straight to the right file and lines: don't list folders or open files only to find out what is there. It was made when this chat started or was last compressed, so files changed since then may differ; it is a guide, and what you claim about code still comes from reading it.
 ```
-{tree}
+{map}
 ```{custom}"#
     )
 }

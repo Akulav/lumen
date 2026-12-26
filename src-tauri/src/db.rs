@@ -110,12 +110,19 @@ impl Db {
                 idx INTEGER NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER NOT NULL,
                 text TEXT NOT NULL, emb BLOB);
             CREATE INDEX IF NOT EXISTS idx_chunk_proj ON chunks(project_id, path);
+            CREATE TABLE IF NOT EXISTS notes(
+                project_id TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, text TEXT NOT NULL,
+                PRIMARY KEY(project_id, path));
             CREATE TABLE IF NOT EXISTS stats(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, tps REAL NOT NULL,
                 tokens INTEGER NOT NULL, created INTEGER NOT NULL);
             "#,
         )?;
         // 0.19: chats remember their assistant
+        // 1.8 cuts code at functions: files indexed before are cut again at the project's next message
+        if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+            c.execute_batch("UPDATE files SET mtime=-1; PRAGMA user_version=1;")?;
+        }
         if !c.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name='assistant_id'")?.exists([])? {
             match c.execute("ALTER TABLE chats ADD COLUMN assistant_id TEXT", []) {
                 // another connection added it between the check and here (two opens at once: tests in parallel)
@@ -181,6 +188,7 @@ impl Db {
         tx.execute("DELETE FROM chats WHERE project_id=?1", [id])?; // messages cascade
         tx.execute("DELETE FROM chunks WHERE project_id=?1", [id])?;
         tx.execute("DELETE FROM files WHERE project_id=?1", [id])?;
+        tx.execute("DELETE FROM notes WHERE project_id=?1", [id])?;
         tx.execute("DELETE FROM projects WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())

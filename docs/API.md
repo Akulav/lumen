@@ -73,7 +73,7 @@ Which tools a chat offers depends on its project folder and the Web toggle.
 | `list_files`, `read_file`, `search_project` | Read the project folder (paths are sandboxed to it; nothing outside can be reached) |
 | `write_file`, `edit_file` | Change project files |
 | `grep`, `file_outline`, `find_symbol`, `compare_files`, `audit_code`, `report_findings` | Code review: search with context, outlines, definitions and references, structured findings |
-| `git_status`, `git_diff`, `run_command` | Run git or the project's own checks; **asks first** (Allow / Always in this chat / Deny) |
+| `git_status`, `git_diff`, `run_command` | Run git or the project's own checks; **asks first** (Allow / Always in this chat / Deny), in the window and on the phone page |
 | `web_search` | Web search through the provider in Settings: DuckDuckGo or Wikipedia (no key), Brave, Tavily (keys) or your SearXNG |
 | `fetch_url` | Read a page as text. With Web off it opens only links that already appear in the conversation |
 | `calculate`, `current_datetime` | Exact arithmetic (a small expression parser, no code execution) and the date |

@@ -89,6 +89,10 @@ header small:empty{display:none}
 .now{color:var(--t2);flex-wrap:wrap}
 .now .pulse{width:9px;height:9px;border-radius:50%;background:var(--glow);animation:breathe 1.4s ease-in-out infinite;margin:0 4px 0 3px}
 .now time{color:var(--t3);font-variant-numeric:tabular-nums}
+.ask{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--warn);border-radius:14px}
+.ask pre{margin:0;padding:10px 12px;border-radius:9px;background:var(--code);font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40vh;overflow-y:auto}
+.ask small{color:var(--t3)}.ask .row{display:flex;flex-wrap:wrap;gap:8px}.ask button{min-height:42px}.ask button:disabled{opacity:.5}
+.chat small.asks{color:var(--warn)}
 .bar{flex-basis:100%;max-width:340px;height:4px;border-radius:2px;background:var(--s3);overflow:hidden}
 .bar span{display:block;height:100%;background:var(--accent);border-radius:2px;transition:width .4s}
 .note{display:flex;align-items:center;gap:12px;font-size:12.5px;color:var(--t3);text-align:center}

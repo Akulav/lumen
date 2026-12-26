@@ -403,7 +403,8 @@ fn dunce(p: PathBuf) -> PathBuf {
     p
 }
 
-pub fn tree(folder: &Path, sub: &str, depth: usize, max_entries: usize) -> String {
+/// `about` adds something to a file's line, by its path in the project.
+pub fn tree(folder: &Path, sub: &str, depth: usize, max_entries: usize, about: &dyn Fn(&str) -> String) -> String {
     let base = folder.join(sub);
     let mut lines = Vec::new();
     let walker = ignore::WalkBuilder::new(&base)
@@ -417,7 +418,8 @@ pub fn tree(folder: &Path, sub: &str, depth: usize, max_entries: usize) -> Strin
         let d = e.depth();
         let name = e.file_name().to_string_lossy();
         let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-        lines.push(format!("{}{}{}", "  ".repeat(d.saturating_sub(1)), name, if is_dir { "/" } else { "" }));
+        let more = if is_dir { "/".to_string() } else { about(&codetools::rel_of(folder, e.path())) };
+        lines.push(format!("{}{}{}", "  ".repeat(d.saturating_sub(1)), name, more));
         if lines.len() >= max_entries {
             lines.push("… (truncated)".into());
             break;
@@ -567,7 +569,14 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
         "file_outline" => {
             let p = need_project()?;
             let (folder, path) = (p.folder.clone(), s(a, "path")?.to_string());
-            blocking(move || codetools::outline(&folder, &path)).await.map(out)
+            let map = crate::map::current(&state, p).await?;
+            blocking(move || {
+                let (text, display) = codetools::outline(&folder, &path)?;
+                let links = map.links(display["path"].as_str().unwrap_or(""));
+                Ok((format!("{text}{links}"), display))
+            })
+            .await
+            .map(out)
         }
         "find_symbol" => {
             let p = need_project()?;
@@ -620,7 +629,13 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
             let depth = a["depth"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
             let root = PathBuf::from(&p.folder);
             let rel = full.strip_prefix(dunce(root.canonicalize()?)).map(|r| r.to_path_buf()).unwrap_or_default();
-            let t = tree(&root, &rel.to_string_lossy(), depth, 400);
+            let map = crate::map::current(&state, p).await?;
+            let notes = crate::map::notes(&state, &p.id);
+            let about = |f: &str| match map.about(f, &notes) {
+                "" => String::new(),
+                a => format!(" - {a}"),
+            };
+            let t = tree(&root, &rel.to_string_lossy(), depth, 400, &about);
             Ok(ToolOutput { content: t, display: json!({"kind": "text"}), ok: true })
         }
         "read_file" => {

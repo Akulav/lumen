@@ -7,6 +7,28 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-26
+
+### Added
+- **Project map**: before the model starts in a project it gets a short map of the folder: what each file is for, its main definitions
+  with line numbers, and how many files use it. It goes straight to the right place instead of opening files to find out what is there.
+  **Settings → Projects → Map** shows it. It takes about a twentieth of the context (at most about 4000 tokens).
+- While the model is idle it writes a line about files that don't say what they are, for the map (Settings → Projects → **Describe files**).
+- **Commands that wait for your OK** can be seen and answered on your phone and through the API (`/lumen/chats/{id}/confirm`).
+
+### Changed
+- The project index notices files changed outside Lumen with every message; before, only *Index again* did.
+- Code is cut at functions and classes instead of in the middle, and a question that names one finds where it is defined first.
+  Existing projects are indexed again once, with their next message.
+- `file_outline` says which files use a file and which it uses; `list_files` says what the files are for.
+- Excerpts attached to a message take a limited part of the context, and code the chat already holds isn't sent again.
+
+### Fixed
+- Project search found nothing until every file had its embedding, which took minutes in a big project.
+- Files changed while a project was being indexed could stay without an embedding.
+- With a small context, the excerpts attached to a message could be more than the model can read.
+- A command waiting for your OK wasn't shown when you opened its chat later, so the reply hung.
+
 ## [1.7.1] - 2026-12-24
 
 ### Added

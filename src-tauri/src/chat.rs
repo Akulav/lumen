@@ -124,8 +124,9 @@ pub fn system_prompt(state: &AppState, chat: &Chat, project: Option<&Project>, w
     sys.push_str(&prompts::images(&crate::imagegen::find_model(&state.settings.read().image_model)));
     sys.push_str(if web { prompts::WEB_TOOLS } else { prompts::LINKS_ONLY });
     if let Some(p) = project {
-        let tree = tools::tree(Path::new(&p.folder), "", 3, 220);
-        sys.push_str(&prompts::project(&p.name, &p.folder, &tree, &p.instructions));
+        // (made at the start of a turn; an estimate before the first message makes do with the file names)
+        let map = crate::map::for_chat(state, &chat.id, &p.id).unwrap_or_else(|| tools::tree(Path::new(&p.folder), "", 3, 220, &|_| String::new()));
+        sys.push_str(&prompts::project(&p.name, &p.folder, &map, &p.instructions));
     }
     if !chat.summary.trim().is_empty() {
         sys.push_str("\n\n# Summary of the earlier part of this conversation (it was compressed to save context)\n");
@@ -503,13 +504,23 @@ async fn store_user(app: &AppHandle, state: &AppState, chat_id: &str, project: O
     }
     // auto-retrieval for project chats
     if let Some(p) = project {
-        if let Ok(hits) = crate::rag::search(app, &p.id, text, 6).await {
-            if !hits.is_empty() {
-                let mut ctx = String::new();
-                for h in &hits {
-                    let t: String = h.text.chars().take(1800).collect();
-                    ctx.push_str(&format!("\n--- {}:{}-{} ---\n{}\n", h.path, h.line_start, h.line_end, t));
+        crate::rag::freshen(app, p).await;
+        if let Ok(mut hits) = crate::rag::search(app, &p.id, text, 8).await {
+            // a small part of the window, and nothing the conversation already holds: the model has the map and can read more
+            let window = state.db.chat(chat_id)?.map(|c| known_budget(state, &c)).unwrap_or(0).max(4096) as usize;
+            let mut room = (window / 12 * 3).min(7000);
+            let earlier: Vec<String> = state.db.messages(chat_id)?.iter().filter(|m| m.role == "user" && !m.compressed).filter_map(|m| m.meta["prompt_content"].as_str().map(str::to_string)).collect();
+            let mut ctx = String::new();
+            hits.retain(|h| {
+                let t = h.text.trim_end();
+                if t.len() > room || earlier.iter().any(|e| e.contains(t)) {
+                    return false;
                 }
+                room -= t.len();
+                ctx.push_str(&format!("\n--- {}:{}-{} ---\n{t}\n", h.path, h.line_start, h.line_end));
+                true
+            });
+            if !hits.is_empty() {
                 meta["prompt_content"] = json!(format!("{}\n\n<retrieved_context note=\"auto-retrieved excerpts from the project, may be partial\">{}</retrieved_context>", full, ctx));
                 meta["retrieved"] = json!(hits.iter().map(|h| json!({"path": h.path, "lines": format!("{}-{}", h.line_start, h.line_end)})).collect::<Vec<_>>());
             }
@@ -1029,6 +1040,9 @@ async fn run_turn(app: &AppHandle, chat_id: &str, project: Option<&Project>, mut
     let mut answered = false;
     let mut image_done = false;
     let mut floor = 0;
+    if let (Some(p), Some(c)) = (project, state.db.chat(chat_id)?) {
+        crate::map::prepare(&state, chat_id, p, budget(&state, &c), false).await;
+    }
     for round in 0..MAX_ROUNDS {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -1343,6 +1357,10 @@ pub async fn compress(app: &AppHandle, chat_id: &str, cancel: &AtomicBool, insid
     }
     state.db.set_summary(chat_id, &summary)?;
     state.db.mark_compressed(chat_id, cut.upto, cut.keep)?;
+    // (the model reads everything again now: the moment for a fresh project map)
+    if let Some(p) = state.db.chat_project(&chat)? {
+        crate::map::prepare(&state, chat_id, &p, b, true).await;
+    }
     // the measured size less what went, plus the new summary (system prompt and tools are in `before`)
     let after = (before.saturating_sub(cut.tokens + llm::estimate_tokens(&chat.summary)) + llm::estimate_tokens(&summary)).max(200);
     state.db.set_chat_ctx(chat_id, after)?;

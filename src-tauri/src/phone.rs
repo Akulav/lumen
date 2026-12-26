@@ -1,7 +1,8 @@
 //! Lumen in a browser (Settings → Phone & API): the web page in `assets/web`, served by the local API (`api.rs`), for a
 //! phone or another computer. The page itself is public; everything under `/lumen/` needs the API key, always, also
 //! when the API is open without one on this computer. It reads and writes chats and picks the model; settings, files
-//! on this computer and allowing commands stay here, and file contents and thinking are never sent.
+//! on this computer stay here, and file contents and thinking are never sent. A command that waits for the user's OK is
+//! shown with its text and can be answered from there (`asking`, `answer`).
 
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -187,7 +188,7 @@ pub fn route(app: &AppHandle, method: &str, path: &str, body: &[u8]) -> Reply {
                 let queued: Vec<String> = state.queued.lock().get(*id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default();
                 let project = state.db.chat_project(&c).ok().flatten().map(|p| p.name);
                 Reply::Json(200, json!({
-                    "id": c.id, "title": c.title, "pinned": c.pinned, "project": project, "busy": busy, "items": view(&messages), "queued": queued,
+                    "id": c.id, "title": c.title, "pinned": c.pinned, "project": project, "busy": busy, "ask": asking(&state, id), "items": view(&messages), "queued": queued,
                     "used": c.ctx_used, "room": chat::known_budget(&state, &c),
                 }))
             }
@@ -211,6 +212,7 @@ pub fn route(app: &AppHandle, method: &str, path: &str, body: &[u8]) -> Reply {
             commands::send_message(app.clone(), id.to_string(), text, think, web, research, Some(attachments));
             Reply::Json(200, json!({"ok": true}))
         }
+        ("POST", ["chats", id, "confirm"]) => answer(st, id, &input),
         ("POST", ["chats", id, "stop"]) => {
             chat::stop(&state, id);
             Reply::Json(200, json!({"ok": true}))
@@ -243,6 +245,32 @@ pub fn route(app: &AppHandle, method: &str, path: &str, body: &[u8]) -> Reply {
     }
 }
 
+/// The command or tool call of a chat that waits for the user's OK.
+fn asking(state: &AppState, chat: &str) -> Option<Value> {
+    let all = state.approvals.lock();
+    let (id, a) = all.iter().find(|(_, a)| a.chat_id == chat)?;
+    // (only the folder's name: paths on this computer stay here)
+    let folder = a.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    Some(json!({"id": id, "text": a.question(), "command": a.command, "folder": folder}))
+}
+
+/// Answers it: exactly the question that was shown, in its own chat, and only once.
+fn answer(state: crate::host::State<Arc<AppState>>, chat: &str, input: &Value) -> Reply {
+    let decision = input["decision"].as_str().unwrap_or("");
+    if !matches!(decision, "allow" | "always" | "deny") {
+        return fail(400, "`decision` is allow, always or deny");
+    }
+    let id = input["ask"].as_str().unwrap_or("");
+    if state.approvals.lock().get(id).is_none_or(|a| a.chat_id != chat) {
+        return fail(409, "This question is no longer waiting: it was answered or the reply was stopped.");
+    }
+    state.log(format!("[api] a command was answered from another device: {decision}"));
+    if !commands::confirm_tool(state, id.to_string(), decision.to_string()) {
+        return fail(409, "This question is no longer waiting: it was answered or the reply was stopped.");
+    }
+    Reply::Json(200, json!({"ok": true}))
+}
+
 /// What a page that shows a chat needs to know as it happens: that something was stored (`rev`: it asks for the chat
 /// again) and the reply being written, piece by piece.
 fn live(state: Arc<AppState>, id: String) -> Next {
@@ -258,7 +286,11 @@ fn live(state: Arc<AppState>, id: String) -> Next {
         }
         let busy = state.generations.lock().contains_key(&id);
         let waiting = state.queued.lock().get(&id).map(Vec::len).unwrap_or(0);
-        let mut line = json!({"rev": format!("{}-{waiting}-{busy}", state.db.changes()), "busy": busy, "asks": busy && !state.approvals.lock().is_empty()});
+        let mut line = json!({"rev": format!("{}-{waiting}-{busy}", state.db.changes()), "busy": busy, "asks": false});
+        if let Some(ask) = asking(&state, &id).filter(|_| busy) {
+            line["asks"] = json!(true);
+            line["ask"] = ask;
+        }
         if !matches!(state.info.read().state.as_str(), "ready" | "stopped" | "error") {
             line["loading"] = json!(true);
         }
@@ -326,13 +358,14 @@ fn overview(state: &AppState) -> Value {
         }
     };
     let busy: Vec<String> = state.generations.lock().keys().cloned().collect();
+    let asks: Vec<String> = state.approvals.lock().values().map(|a| a.chat_id.clone()).collect();
     let chats: Vec<Value> = state
         .db
         .all_chats()
         .unwrap_or_default()
         .into_iter()
         .take(1000)
-        .map(|c| json!({"title": c.title, "busy": busy.contains(&c.id), "updated": c.updated, "pinned": c.pinned, "project": c.project_id, "id": c.id}))
+        .map(|c| json!({"title": c.title, "busy": busy.contains(&c.id), "asks": asks.contains(&c.id), "updated": c.updated, "pinned": c.pinned, "project": c.project_id, "id": c.id}))
         .collect();
     let models: Vec<Value> = crate::models::local_models(state).into_iter().map(|m| json!({"file": m.file, "size": m.size, "active": m.active && i.state == "ready", "vision": m.vision})).collect();
     let projects: Vec<Value> = state.db.projects().unwrap_or_default().into_iter().map(|p| json!({"id": p.id, "name": p.name})).collect();
@@ -413,6 +446,27 @@ mod tests {
         assert_eq!(v[3]["images"][0]["file"], "a.png");
         let all = json!(v).to_string();
         assert!(!all.contains("secret") && !all.contains("a long file"), "file contents stay on the computer");
+    }
+
+    #[test]
+    fn a_question_is_answered_once_and_in_its_own_chat() {
+        let state = Arc::new(AppState::new().unwrap());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let ask = crate::state::Approval { chat_id: "c1".into(), scope: "run".into(), command: "npm test".into(), cwd: "C:\\Users\\me\\shop".into(), answer: tx };
+        state.approvals.lock().insert("q1".into(), ask);
+        assert!(asking(&state, "c2").is_none());
+        assert_eq!(asking(&state, "c1").unwrap(), json!({"id": "q1", "text": "The model wants to run a command", "command": "npm test", "folder": "shop"}));
+        let code = |chat: &str, body: Value| match answer(crate::host::State(&state), chat, &body) {
+            Reply::Json(c, _) => c,
+            _ => 0,
+        };
+        assert_eq!(code("c2", json!({"ask": "q1", "decision": "allow"})), 409);
+        assert_eq!(code("c1", json!({"ask": "q1", "decision": "yes"})), 400);
+        assert_eq!(code("c1", json!({"decision": "allow"})), 409);
+        assert!(rx.try_recv().is_err(), "nothing ran so far");
+        assert_eq!(code("c1", json!({"ask": "q1", "decision": "allow"})), 200);
+        assert_eq!(rx.try_recv().unwrap(), "allow");
+        assert_eq!(code("c1", json!({"ask": "q1", "decision": "allow"})), 409);
     }
 
     #[test]

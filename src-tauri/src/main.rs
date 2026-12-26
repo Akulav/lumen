@@ -18,6 +18,7 @@ mod gui;
 mod host;
 mod llm;
 mod macos;
+mod map;
 mod mcp;
 mod metrics;
 mod phone;

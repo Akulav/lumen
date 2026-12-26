@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::host::{AppHandle, Emitter, Manager};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::db::Project;
 use crate::extract;
 use crate::state::{mtime_secs, AppState};
 
@@ -97,6 +98,19 @@ pub fn chunk(text: &str, code: bool) -> Vec<(usize, usize, String)> {
                 j = b + 1;
             }
         }
+        // code ends before the next function or class where it can, so that a chunk holds whole ones: a line that isn't
+        // indented, after an empty line or a closing bracket (a comment above it goes along)
+        let mut whole = false;
+        if code && j < n {
+            let starts = |k: usize| {
+                let (l, before) = (&lines[k].1, lines[k - 1].1.trim());
+                l.starts_with(|c: char| !c.is_whitespace() && !matches!(c, '}' | ')' | ']')) && (before.is_empty() || matches!(before, "}" | "};" | "});" | "end"))
+            };
+            if let Some(b) = (i + (j - i) * 2 / 5 + 1..=j).rev().find(|&k| starts(k)) {
+                j = b;
+                whole = true;
+            }
+        }
         let body: Vec<&str> = lines[i..j].iter().map(|(_, s)| s.as_str()).collect();
         let body = body.join("\n");
         if !body.trim().is_empty() {
@@ -105,7 +119,7 @@ pub fn chunk(text: &str, code: bool) -> Vec<(usize, usize, String)> {
         if j >= n {
             break;
         }
-        i = j.saturating_sub(overlap).max(i + 1);
+        i = if whole { j } else { j.saturating_sub(overlap).max(i + 1) };
     }
     out
 }
@@ -255,6 +269,13 @@ pub async fn search(app: &AppHandle, project_id: &str, query: &str, k: usize) ->
             }
         }
     }
+    // names in the question that the project defines: the places where they are defined go first
+    let map = state.maps.lock().get(project_id).cloned();
+    for (rank, (file, line)) in map.iter().flat_map(|m| m.defined(query)).enumerate() {
+        if let Some(d) = idx.chunks.iter().position(|c| c.path == file && c.line_start <= line && line <= c.line_end) {
+            *fused.entry(d).or_default() += 1.0 / (30.0 + rank as f32);
+        }
+    }
     let mut v: Vec<(usize, f32)> = fused.into_iter().collect();
     v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     // diversify: at most 3 chunks per file
@@ -319,18 +340,19 @@ pub fn walk(folder: &Path) -> Vec<(String, i64, u64)> {
 pub async fn index_project(app: &AppHandle, project_id: &str) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let project = state.db.project(project_id)?.ok_or_else(|| anyhow::anyhow!("project not found"))?;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let read = Arc::new(AtomicBool::new(false));
     {
         let mut m = state.indexing.lock();
         if m.contains_key(project_id) {
             return Ok(()); // already running
         }
-        m.insert(project_id.to_string(), cancel.clone());
+        m.insert(project_id.to_string(), read.clone());
     }
-    let r = index_inner(app, &state, &project.id, PathBuf::from(&project.folder), &cancel).await;
+    let r = index_inner(app, &state, &project.id, PathBuf::from(&project.folder), &read).await;
     state.indexing.lock().remove(project_id);
     state.indexes.lock().remove(project_id);
     let _ = load_index(&state, project_id);
+    *state.map_wanted.lock() = Some(project_id.to_string());
     match &r {
         Ok(_) => emit_progress(app, project_id, "done", 1, 1, json!(stats(&state, project_id))),
         Err(e) => emit_progress(app, project_id, "error", 0, 0, json!({"error": e.to_string()})),
@@ -348,16 +370,75 @@ pub fn stats(state: &AppState, project_id: &str) -> serde_json::Value {
     json!({"files": files, "chunks": chunks, "embedded": embedded})
 }
 
-async fn index_inner(app: &AppHandle, state: &Arc<AppState>, pid: &str, folder: PathBuf, cancel: &AtomicBool) -> Result<()> {
+/// The files as they were indexed: path → (time, size).
+fn known_files(state: &AppState, pid: &str) -> Result<HashMap<String, (i64, u64)>> {
+    let c = state.db.0.lock();
+    let mut st = c.prepare("SELECT path, mtime, size FROM files WHERE project_id=?1")?;
+    let rows = st.query_map([pid], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as u64))))?;
+    Ok(rows.flatten().collect())
+}
+
+/// Before a message in a project: what changed on disk since (an editor, git, another program) gets into the index. A few
+/// files right away, their vectors after that; a lot in the background.
+pub async fn freshen(app: &AppHandle, p: &Project) {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    if let Err(e) = crate::map::current(&state, p).await {
+        state.log(format!("[map] {}: {e}", p.name));
+    }
+    // still reading the files (a new project): give it a moment, so that the first question already finds them
+    let reading = |s: &AppState| s.indexing.lock().get(&p.id).is_some_and(|read| !read.load(Ordering::SeqCst));
+    let wait = async || {
+        for _ in 0..100 {
+            if !reading(&state) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    if reading(&state) {
+        return wait().await;
+    }
+    let embedding = state.indexing.lock().contains_key(&p.id);
+    let folder = PathBuf::from(&p.folder);
+    let f2 = folder.clone();
+    let (Ok(files), Ok(known)) = (tokio::task::spawn_blocking(move || walk(&f2)).await, known_files(&state, &p.id)) else { return };
+    let present: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    let gone: Vec<&String> = known.keys().filter(|k| !present.contains(k.as_str())).collect();
+    let changed: Vec<&(String, i64, u64)> = files.iter().filter(|f| known.get(&f.0) != Some(&(f.1, f.2))).collect();
+    if gone.is_empty() && changed.is_empty() {
+        return;
+    }
+    let (app, pid) = (app.clone(), p.id.clone());
+    if !embedding && (changed.len() > 40 || gone.len() > 40 || changed.iter().map(|f| f.2).sum::<u64>() > 4_000_000) {
+        crate::host::async_runtime::spawn(async move {
+            let _ = index_project(&app, &pid).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await; // (it has started by then)
+        return wait().await;
+    }
+    for path in gone {
+        let c = state.db.0.lock();
+        let _ = c.execute("DELETE FROM chunks WHERE project_id=?1 AND path=?2", params![pid, path]);
+        let _ = c.execute("DELETE FROM files WHERE project_id=?1 AND path=?2", params![pid, path]);
+    }
+    for (rel, mtime, size) in &changed {
+        index_file(&state, &pid, &folder, rel, *mtime, *size).await;
+    }
+    state.log(format!("[index] {}: {} changed files", p.name, changed.len()));
+    state.indexes.lock().remove(&pid);
+    if !embedding && state.settings.read().semantic_search {
+        crate::host::async_runtime::spawn(async move {
+            let _ = embed_missing(&app, &state, &pid, &mut HashSet::new()).await;
+            state.indexes.lock().remove(&pid);
+        });
+    }
+}
+
+async fn index_inner(app: &AppHandle, state: &Arc<AppState>, pid: &str, folder: PathBuf, read: &AtomicBool) -> Result<()> {
     emit_progress(app, pid, "scan", 0, 0, json!({}));
     let f2 = folder.clone();
     let files = tokio::task::spawn_blocking(move || walk(&f2)).await?;
-    let known: HashMap<String, (i64, u64)> = {
-        let c = state.db.0.lock();
-        let mut st = c.prepare("SELECT path, mtime, size FROM files WHERE project_id=?1")?;
-        let rows = st.query_map([pid], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as u64))))?;
-        rows.flatten().collect()
-    };
+    let known = known_files(state, pid)?;
     let present: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
     {
         let c = state.db.0.lock();
@@ -369,16 +450,18 @@ async fn index_inner(app: &AppHandle, state: &Arc<AppState>, pid: &str, folder: 
     let changed: Vec<&(String, i64, u64)> = files.iter().filter(|f| known.get(&f.0) != Some(&(f.1, f.2))).collect();
     let total = changed.len();
     for (n, (rel, mtime, size)) in changed.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
         if n % 3 == 0 {
             emit_progress(app, pid, "extract", n, total, json!({"file": rel}));
         }
         index_file(state, pid, &folder, rel, *mtime, *size).await;
     }
+    // the search by words works from here on; the vectors can take minutes
+    state.indexes.lock().remove(pid);
+    read.store(true, Ordering::SeqCst);
     if state.settings.read().semantic_search {
-        embed_missing(app, state, pid, cancel).await?;
+        // (files that change meanwhile bring new chunks: until none is left that wasn't tried)
+        let mut tried = HashSet::new();
+        while embed_missing(app, state, pid, &mut tried).await? {}
     }
     Ok(())
 }
@@ -404,22 +487,20 @@ pub async fn index_file(state: &AppState, pid: &str, folder: &Path, rel: &str, m
     );
 }
 
-async fn embed_missing(app: &AppHandle, state: &Arc<AppState>, pid: &str, cancel: &AtomicBool) -> Result<()> {
+/// Vectors for the chunks that have none. Returns whether there were any that aren't in `tried`.
+async fn embed_missing(app: &AppHandle, state: &Arc<AppState>, pid: &str, tried: &mut HashSet<i64>) -> Result<bool> {
     let todo: Vec<(i64, String, String)> = {
         let c = state.db.0.lock();
         let mut st = c.prepare("SELECT id, path, text FROM chunks WHERE project_id=?1 AND emb IS NULL")?;
         let rows = st.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.flatten().collect()
+        rows.flatten().filter(|r: &(i64, String, String)| tried.insert(r.0)).collect()
     };
     if todo.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let total = todo.len();
     emit_progress(app, pid, "embed", 0, total, json!({}));
     for (bi, batch) in todo.chunks(16).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
         let inputs: Vec<String> = batch
             .iter()
             .map(|(_, p, t)| {
@@ -438,7 +519,7 @@ async fn embed_missing(app: &AppHandle, state: &Arc<AppState>, pid: &str, cancel
         }
         emit_progress(app, pid, "embed", ((bi + 1) * 16).min(total), total, json!({}));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Re-index a single file after the assistant wrote it.
@@ -449,9 +530,8 @@ pub async fn refresh_file(app: &AppHandle, pid: &str, folder: &Path, rel: &str) 
     index_file(&state, pid, folder, rel, mtime_secs(&md), md.len()).await;
     // drop the cached index now (lexical search sees the new text) and again once vectors exist
     state.indexes.lock().remove(pid);
-    let cancel = AtomicBool::new(false);
-    if state.settings.read().semantic_search {
-        let _ = embed_missing(app, &state, pid, &cancel).await;
+    if state.settings.read().semantic_search && !state.indexing.lock().contains_key(pid) {
+        let _ = embed_missing(app, &state, pid, &mut HashSet::new()).await;
     }
     state.indexes.lock().remove(pid);
 }

@@ -157,6 +157,8 @@ pub struct Lumen {
     pub toasts: Vec<Toast>,
     pub confirm_delete: Option<(String, String)>,
     pub project_edits: Vec<(String, Editor)>,
+    /// The project whose map is open in Settings, and what `map::show` said.
+    pub project_map: Option<(String, serde_json::Value)>,
     pub show_logs: bool,
 }
 
@@ -253,6 +255,7 @@ impl Lumen {
             toasts: Vec::new(),
             confirm_delete: None,
             project_edits: Vec::new(),
+            project_map: None,
             show_logs: false,
             settings,
             app,
@@ -369,7 +372,8 @@ impl Lumen {
             tool: l.get("tool").filter(|t| !t.is_null()).cloned(),
         });
         self.open = Some(OpenChat { chat, messages, busy: v["busy"].as_bool().unwrap_or(false), queued: self.st.queued.lock().get(id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default() });
-        self.confirm = None;
+        // (a question asked while another chat was open is still waiting)
+        self.confirm = self.st.approvals.lock().iter().find(|(_, a)| a.chat_id == id).map(|(k, a)| Confirm { id: k.clone(), scope: a.scope.clone(), command: a.command.clone(), cwd: a.cwd.clone() });
         self.notice = None;
         self.renaming = None;
         self.editing = None;
@@ -450,6 +454,11 @@ impl Lumen {
                 "index-progress" => {
                     if ev.payload["phase"] == "done" {
                         self.toast("Project indexed", false);
+                    }
+                }
+                "map-progress" => {
+                    if let Some(pid) = self.project_map.as_ref().map(|m| m.0.clone()).filter(|p| ev.payload["project_id"] == p.as_str()) {
+                        self.load_map(pid, cx);
                     }
                 }
                 "update-status" => self.updates = self.st.updates.read().clone(),
