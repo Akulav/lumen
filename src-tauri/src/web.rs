@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use crate::state::{AppState, LUMEN_UA};
+use crate::state::{AppState, BROWSER_UA, LUMEN_UA};
 
 static TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]+>").unwrap());
 
@@ -212,21 +212,65 @@ pub struct Page {
     pub text: String,
 }
 
-pub async fn fetch(state: &AppState, url: &str) -> Result<Page> {
-    let url = url.trim();
-    if !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some()) {
-        return Err(anyhow!("only http(s) URLs are supported"));
+/// Follows no redirects by itself: `fetch` looks at each address first.
+fn page_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(BROWSER_UA)
+            .connect_timeout(Duration::from_secs(20))
+            .build()
+            .expect("page HTTP client")
+    })
+}
+
+/// Refuses an address on this computer or the local network, also behind a public-looking name.
+async fn only_public(u: &reqwest::Url) -> Result<()> {
+    let mut local = crate::tools::is_local_address(u.as_str());
+    if let (false, Some(host)) = (local, u.host_str()) {
+        // (a name that can't be looked up here may still work through a proxy)
+        if let Ok(mut ips) = tokio::net::lookup_host((host.trim_matches(['[', ']']), 0)).await {
+            local = ips.any(|a| crate::tools::is_local_ip(a.ip()));
+        }
     }
-    let mut req = state.http.get(url);
-    if url.contains(".wikipedia.org/") {
-        req = req.header("User-Agent", LUMEN_UA);
+    if local {
+        return Err(anyhow!("`{u}` leads to this computer or the local network; such addresses open only when the user gives the link in a message"));
     }
-    let resp = req
-        .header("Accept", "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await?;
+    Ok(())
+}
+
+/// Reads a page. `given`: the user gave this link, so its host may be on the local network; no other page or redirect
+/// may lead there.
+pub async fn fetch(url: &str, given: bool) -> Result<Page> {
+    let mut at = reqwest::Url::parse(url.trim()).map_err(|_| anyhow!("only http(s) URLs are supported"))?;
+    let first = at.host_str().map(str::to_string);
+    let mut hops = 0;
+    let resp = loop {
+        if !matches!(at.scheme(), "http" | "https") || at.host_str().is_none() {
+            return Err(anyhow!("only http(s) URLs are supported"));
+        }
+        if !given || at.host_str() != first.as_deref() {
+            only_public(&at).await?;
+        }
+        let mut req = page_http().get(at.clone());
+        if at.host_str().is_some_and(|h| h.ends_with(".wikipedia.org")) {
+            req = req.header("User-Agent", LUMEN_UA);
+        }
+        let resp = req
+            .header("Accept", "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        let to = resp.headers().get("location").and_then(|v| v.to_str().ok()).filter(|_| resp.status().is_redirection());
+        let Some(to) = to else { break resp };
+        at = at.join(to).map_err(|_| anyhow!("the page redirects to an invalid address"))?;
+        hops += 1;
+        if hops > 10 {
+            return Err(anyhow!("too many redirects"));
+        }
+    };
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         // (GitHub answers 404 for a private repository too: say so, so the model can tell the user)
@@ -282,12 +326,19 @@ pub fn readable(html: &str) -> (String, String) {
         .or_else(|| Selector::parse("body").ok().and_then(|s| doc.select(&s).next()));
     let mut out = String::new();
     if let Some(r) = root {
-        walk(r, &mut out);
+        walk(r, &mut out, 0);
     }
     (title, squeeze(&out))
 }
 
-fn walk(e: ElementRef, out: &mut String) {
+/// Elements inside each other that are looked at one by one; a page nested deeper (nobody writes one by hand) would use up
+/// the stack and end Lumen.
+const MAX_DEPTH: usize = 256;
+
+fn walk(e: ElementRef, out: &mut String, depth: usize) {
+    if depth > MAX_DEPTH {
+        return e.text().for_each(|t| out.push_str(t));
+    }
     for child in e.children() {
         match child.value() {
             Node::Text(t) => out.push_str(t),
@@ -311,7 +362,7 @@ fn walk(e: ElementRef, out: &mut String) {
                     out.push_str("- ");
                 }
                 if let Some(ce) = ElementRef::wrap(child) {
-                    walk(ce, out);
+                    walk(ce, out, depth + 1);
                 }
                 if block {
                     out.push('\n');
@@ -367,6 +418,45 @@ mod tests {
         assert_eq!(hits[0].title, "Rust (programming language) – Wikipedia");
         assert_eq!(hits[1].url, "https://www.rust-lang.org/");
         assert_eq!(hits[1].snippet, "Official site");
+    }
+
+    #[test]
+    fn a_deeply_nested_page_is_read() {
+        let html = format!("<body>{}deep text{}</body>", "<div>".repeat(50_000), "</div>".repeat(50_000));
+        assert!(readable(&html).1.contains("deep text"));
+    }
+
+    /// A given link may be local; what it redirects to on another host, and links the model found, may not.
+    #[test]
+    fn redirects_dont_reach_the_local_network() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let mut b = [0u8; 4096];
+                    let n = s.read(&mut b).await.unwrap();
+                    let to = match String::from_utf8_lossy(&b[..n]).split(' ').nth(1).unwrap() {
+                        "/same" => Some("/page".to_string()),
+                        "/other" => Some(format!("http://localhost:{port}/page")),
+                        _ => None,
+                    };
+                    let a = match to {
+                        Some(to) => format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                        None => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret".into(),
+                    };
+                    let _ = s.write_all(a.as_bytes()).await;
+                }
+            });
+            let base = format!("http://127.0.0.1:{port}");
+            assert_eq!(fetch(&format!("{base}/same"), true).await.unwrap().text, "secret");
+            for (path, given) in [("/other", true), ("/page", false)] {
+                let e = fetch(&format!("{base}{path}"), given).await.unwrap_err().to_string();
+                assert!(e.contains("local network"), "{path}: {e}");
+            }
+        });
     }
 
     #[test]

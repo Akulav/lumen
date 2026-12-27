@@ -415,7 +415,7 @@ impl AppState {
         let db = Db::open(&paths.data.join("lumen.db"))?;
         let settings = load_settings(&paths);
         let http = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+            .user_agent(BROWSER_UA)
             .connect_timeout(std::time::Duration::from_secs(20))
             .build()?;
         let api_key = format!("{}{}", new_id(), new_id());
@@ -549,6 +549,9 @@ pub fn mtime_secs(md: &std::fs::Metadata) -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// What web pages are read with.
+pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
 /// Honest User-Agent for services whose API etiquette asks for one (Wikipedia).
 pub const LUMEN_UA: &str = concat!("Lumen/", env!("CARGO_PKG_VERSION"), " (local desktop AI assistant; llama.cpp)");

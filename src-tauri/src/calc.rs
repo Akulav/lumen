@@ -200,6 +200,16 @@ impl Parser<'_> {
 
     // unary := ('-'|'+') unary | power
     fn unary(&mut self) -> Result<f64> {
+        self.depth += 1;
+        if self.depth > 200 {
+            return Err(anyhow!("expression is nested too deeply"));
+        }
+        let v = self.signed();
+        self.depth -= 1;
+        v
+    }
+
+    fn signed(&mut self) -> Result<f64> {
         if self.eat(&Tok::Op('-')) {
             return Ok(-self.unary()?);
         }

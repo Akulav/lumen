@@ -50,7 +50,7 @@ The owner wants every change to ship as a release. For **every** change set (fea
   release. Plain `X.Y.Z` versions only. Tag only the release commit (`npm run release` does it).
 - Exactly one file per system – the same file installs and updates (updater.rs `asset_name`):
   `lumen-X.Y.Z-windows-x64-setup.exe` (Inno Setup) and `lumen-X.Y.Z-linux-x64`, plus `lumen-X.Y.Z-SHA256SUMS.txt`
-  (and the pre-1.2.0 names while `OLD_NAMES` in release.yml is on). No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
+  (the pre-1.2.0 names are gone since 1.8.1: `OLD_NAMES` in release.yml is off). No zip or other extras (release.yml fails if any appear). Keep these names: installed copies
   look for them.
 - `.github/workflows/ci.yml`: every push/PR – `version.sh`, package.json and Cargo.toml agree, `cargo clippy -D warnings` + `cargo
   test` on Windows / Ubuntu 22.04, and the setup compiles. Keep `Cargo.lock` and `package-lock.json`
@@ -228,6 +228,7 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
 - Local API (`api.rs`, documented in `docs/LOCAL_API.md`: update it with every change; its examples are meant to run as written): off by default, 127.0.0.1 only unless `api_lan` (which needs `api_key`); no CORS headers. `ensure_model`
   loads the model an app names, never while a reply runs (`in_use` / `generations`); apps get the `http://` address (they refuse
   our certificate); every request is logged (`[api] ip GET /v1/models -> 200`) and shown in Settings (`api_last`).
+- `web::fetch` checks every hop itself: only a link the user gave (`given`) may lead to this computer or the local network.
 - Tool file access goes through `tools::resolve` (keeps paths inside the project folder) and `backup()` before writing.
 - llama-servers require `state.api_key` (`--api-key`): talk to them with `state.local` (sends the key), never `state.http`.
 - Downloads: pass the expected SHA-256 to `download::download` (GitHub `digest` for llama.cpp, HF LFS oid for models).

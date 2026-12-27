@@ -7,6 +7,27 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-27
+
+### Changed
+- Releases have one file per system again. The second copies under the names from before 1.2.0 are gone: a Lumen older than 1.2.0
+  can't update itself any more, download the current file once.
+
+### Fixed
+- **Undo** deleted a file the model had replaced when its old content wasn't UTF-8 text. Such files are no longer written over.
+- Text in the answers of MCP servers could get broken letters.
+- Word documents that contain text like `&lt;` were read wrong.
+
+### Security
+- Local API without a key: a website open in your browser could send it requests. These get `403` now.
+- Local API with network access: devices without the key could fill the memory with large requests.
+- Web pages the model opens can no longer lead it to this computer or your local network through a redirect or a name that points there.
+- A crafted web page, request, Word file or calculation could crash Lumen.
+- Git status and diff no longer run programs named in a downloaded project's own settings to check signatures or fetch missing files,
+  and leave out changes inside submodules.
+- The question before an MCP tool runs says when part of its input isn't shown.
+- Updated libraries with known vulnerabilities (serde_json, url).
+
 ## [1.8.0] - 2026-12-26
 
 ### Added

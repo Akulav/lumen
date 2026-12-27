@@ -408,8 +408,12 @@ impl Server {
         use futures_util::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
+        let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
-            buf.push_str(&String::from_utf8_lossy(&chunk?));
+            // (whole lines only: a chunk can end in the middle of a letter)
+            bytes.extend_from_slice(&chunk?);
+            let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else { continue };
+            buf.push_str(&String::from_utf8_lossy(&bytes.drain(..=end).collect::<Vec<u8>>()));
             while let Some(end) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
                 let event: String = buf.drain(..end).collect();
                 buf = buf.trim_start_matches(['\r', '\n']).to_string();
@@ -699,7 +703,13 @@ pub async fn call(ctx: &crate::tools::ToolCtx<'_>, call_id: &str, exposed: &str,
     }
     let args = if args.is_object() { args.clone() } else { json!({}) };
     if !server.cfg.trust {
-        let shown: String = serde_json::to_string_pretty(&args).unwrap_or_default().chars().take(1500).collect();
+        let all = serde_json::to_string_pretty(&args).unwrap_or_default();
+        let mut shown: String = all.chars().take(1500).collect();
+        // (say so when something is not shown: the user decides by this text)
+        let hidden = all.chars().count().saturating_sub(1500);
+        if hidden > 0 {
+            shown.push_str(&format!("\n… and {hidden} more characters that are not shown here"));
+        }
         let command = format!("{} › {}\n{}", server.cfg.name, tool, shown);
         crate::codetools::confirm(ctx.app, ctx.chat_id, call_id, &format!("mcp:{}", server.cfg.name), &command, "", ctx.cancel).await?;
     }

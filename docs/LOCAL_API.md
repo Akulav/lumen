@@ -479,7 +479,7 @@ Errors have OpenAI's shape. Those from llama.cpp also carry a `code`:
 |---|---|---|
 | `400` | The body isn't a JSON object, a field is missing or wrong, the text is longer than the context, or a refused image prompt | Read `message`. With `exceed_context_size_error`, shorten the text or raise the context size on Lumen's Engine page |
 | `401` | Key missing or wrong | Copy it again from Settings |
-| `403` | `/lumen/…` while no key is set | Set a key |
+| `403` | `/lumen/…`, or a request that looks like it comes from a website, while no key is set | Set a key |
 | `404` | Unknown address, or unknown model in `/v1/models/{id}` | Check the path; see [the list](#all-endpoints) |
 | `405` | `GET` instead of `POST`, or the other way round | |
 | `409` | Another model is answering, or a picture can't be made during a reply | Try again when it is done |
@@ -496,6 +496,8 @@ event: `data: {"error": {"message": …}}`, without a `[DONE]`.
 - Request bodies up to 64 MiB, headers up to 64 KiB.
 - One request per connection (HTTP/1.1, `Connection: close`). There is no rate limit.
 - No CORS headers: web pages from other sites can't read the answers in a browser. Call the API from a program or a server.
+- Without a key, requests that could come from a website get `403`: those sent to a public name instead of `127.0.0.1`,
+  `localhost`, `host.docker.internal` or a local name, and those a browser page sends that aren't `application/json`. Set a key to allow them.
 
 ## What is not supported
 

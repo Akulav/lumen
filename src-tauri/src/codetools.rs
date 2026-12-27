@@ -573,10 +573,14 @@ async fn git(g: &GitCtx<'_>, args: &[&str]) -> Result<String> {
     let state = g.app.state::<Arc<AppState>>().inner().clone();
     let exe = git_exe().ok_or_else(|| anyhow!("git is not installed (looked in PATH, Git for Windows and GitHub Desktop)"))?;
     // A project's own .git/config can name programs that git status/diff would run (fsmonitor,
-    // clean/smudge filters, textconv): a downloaded repository must not run code when the user allows
+    // clean/smudge filters, textconv; a submodule has a config of its own, so its files are left out): a downloaded repository must not run code when the user allows
     // "git status". Those settings are switched off for every call.
     let mut full: Vec<String> = [
         "--no-pager", "-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.pager=cat", "-c", "core.fsmonitor=false",
+        // (signatures are checked with the program in gpg.program; a partial clone would fetch missing files, with ssh or
+        // the program in remote.*.uploadpack)
+        "-c", "log.showSignature=false", "-c", "protocol.allow=never", "-c", "protocol.file.allow=never", "-c", "protocol.ssh.allow=never",
+        "-c", "protocol.git.allow=never", "-c", "protocol.http.allow=never", "-c", "protocol.https.allow=never", "-c", "protocol.ext.allow=never",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -635,7 +639,7 @@ async fn ensure_repo(g: &GitCtx<'_>) -> Result<()> {
 pub async fn git_status(g: &GitCtx<'_>) -> Result<(String, Value)> {
     confirm(g.app, g.chat_id, g.call_id, "git", "git status --porcelain -b -- .  &&  git log --oneline -n 10 -- .", g.folder, g.cancel).await?;
     ensure_repo(g).await?;
-    let status = git(g, &["status", "--porcelain=v1", "-b", "--untracked-files=all", "--", "."]).await?;
+    let status = git(g, &["status", "--porcelain=v1", "-b", "--untracked-files=all", "--ignore-submodules=dirty", "--", "."]).await?;
     let log = git(g, &["log", "--oneline", "--decorate=short", "-n", "10", "--", "."]).await.unwrap_or_default();
     let mut branch = String::new();
     let mut files = Vec::new();
@@ -672,7 +676,7 @@ pub async fn git_diff(g: &GitCtx<'_>, a: &Value) -> Result<(String, Value)> {
         None => ".".to_string(),
     };
     // (--no-textconv: a textconv driver in the repo's config would be a program to run)
-    let mut args: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--no-textconv".into(), "--unified=3".into(), "-M".into()];
+    let mut args: Vec<String> = vec!["diff".into(), "--no-ext-diff".into(), "--no-textconv".into(), "--ignore-submodules=dirty".into(), "--unified=3".into(), "-M".into()];
     if staged {
         args.push("--staged".into());
     }

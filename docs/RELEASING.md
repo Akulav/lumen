@@ -35,7 +35,7 @@ One file per system, the same file installs and updates:
 
 **These names are API**: installed copies download their file by name and refuse it unless it matches its line in the checksums file. Never rename them.
 
-The pattern is `<repo>-X.Y.Z-<system>` in every Akulav repository. Up to 1.1.2 the files were called `Lumen-setup.exe`, `lumen-linux-x64` and `SHA256SUMS.txt`, and those copies still look for these names, so `release.yml` publishes them too while its `OLD_NAMES` is `"true"`. Once it is `"false"`, a copy older than 1.2.0 has to be updated by hand.
+The pattern is `<repo>-X.Y.Z-<system>` in every Akulav repository. Up to 1.1.2 the files were called `Lumen-setup.exe`, `lumen-linux-x64` and `SHA256SUMS.txt`; releases carried those names too until 1.8.0 (`OLD_NAMES` in `release.yml`, now `"false"`). A copy older than 1.2.0 has to be updated by hand once: download the current file and run it.
 
 ## Checking a download
 

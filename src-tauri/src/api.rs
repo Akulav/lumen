@@ -318,11 +318,37 @@ struct Request {
     path: String,
     /// every key it brought (`Authorization`, `x-api-key`, `api-key`)
     keys: Vec<String>,
+    host: String,
+    /// sent by a page in a browser (it has an `Origin`)
+    browser: bool,
+    json: bool,
+    /// empty when the key is wrong
     body: Vec<u8>,
 }
 
+/// Compares every byte, so the time it takes says nothing about how much of a guess was right.
+fn same_key(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+impl Request {
+    fn has_key(&self, key: &str) -> bool {
+        key.is_empty() || self.keys.iter().any(|k| same_key(k, key))
+    }
+
+    /// Without a key any website open in a browser on this computer could use the API: under a name of its own that
+    /// leads to 127.0.0.1 (DNS rebinding), or with a form-like POST, which browsers send without asking first.
+    fn is_from_a_website(&self) -> bool {
+        let url = format!("http://{}/", self.host);
+        let ip = reqwest::Url::parse(&url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok())).unwrap_or(false);
+        let foreign = !self.host.is_empty() && !ip && !crate::tools::is_local_address(&url);
+        foreign || (self.browser && self.method == "POST" && !self.json)
+    }
+}
+
 /// Reads one request (headers + Content-Length body). Errors carry the HTTP status to answer with.
-async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)> {
+/// The body is only kept when the request has the `key`: nobody else gets to fill the memory.
+async fn read_request<S: Socket>(sock: &mut S, key: &str) -> Result<Request, (u16, String)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -344,6 +370,7 @@ async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)>
     let (method, target) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("/").to_string());
     let mut len = 0usize;
     let (mut keys, mut chunked, mut expects) = (Vec::new(), false, false);
+    let (mut host, mut browser, mut json) = (String::new(), false, false);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         match k.trim().to_ascii_lowercase().as_str() {
@@ -353,6 +380,9 @@ async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)>
                 let bearer = v.get(..7).is_some_and(|b| b.eq_ignore_ascii_case("bearer "));
                 keys.push(if bearer { v[7..].trim() } else { v }.to_string());
             }
+            "host" => host = v.trim().to_string(),
+            "origin" => browser = true,
+            "content-type" => json = v.trim().to_ascii_lowercase().starts_with("application/json"),
             "x-api-key" | "api-key" => keys.push(v.trim().to_string()),
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "expect" => expects = v.to_ascii_lowercase().contains("100-continue"),
@@ -361,6 +391,28 @@ async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)>
     }
     if len > MAX_BODY {
         return Err((413, "request too large".into()));
+    }
+    let path = target.split('?').next().unwrap_or("/").trim_end_matches('/').to_string();
+    let mut req = Request { method, path, keys, host, browser, json, body: Vec::new() };
+    if !req.has_key(key) {
+        // read a small body to its end and forget it: closing on unread data could swallow the answer
+        if !expects && (len > 0 || chunked) {
+            let mut got = buf.len() - head_end - 4;
+            let mut end = buf.ends_with(b"0\r\n\r\n");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while got < (1 << 20) && if chunked { !end } else { got < len } {
+                    match sock.read(&mut chunk).await {
+                        Ok(n) if n > 0 => {
+                            got += n;
+                            end = chunk[..n].ends_with(b"0\r\n\r\n");
+                        }
+                        _ => break,
+                    }
+                }
+            })
+            .await;
+        }
+        return Ok(req);
     }
     if expects {
         let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
@@ -383,9 +435,8 @@ async fn read_request<S: Socket>(sock: &mut S) -> Result<Request, (u16, String)>
             whole = done(&body)?;
         }
     }
-    let body = whole.unwrap_or_default();
-    let path = target.split('?').next().unwrap_or("/").trim_end_matches('/').to_string();
-    Ok(Request { method, path, keys, body })
+    req.body = whole.unwrap_or_default();
+    Ok(req)
 }
 
 /// The content of a chunked body; None while its end hasn't arrived.
@@ -498,7 +549,7 @@ async fn hung_up<S: Socket>(sock: &mut S) {
 /// One connection, one request (answered with `Connection: close`). Returns what a program asked for and the status it
 /// got; None for the web page.
 async fn handle<S: Socket>(sock: &mut S, key: &str, client: &reqwest::Client, backend: &impl Backend) -> Result<Option<(String, u16)>> {
-    let req = match tokio::time::timeout(std::time::Duration::from_secs(60), read_request(sock)).await {
+    let req = match tokio::time::timeout(std::time::Duration::from_secs(60), read_request(sock, key)).await {
         Ok(Ok(r)) => r,
         Ok(Err((code, msg))) => {
             reply_json(sock, code, &error_body(&msg, "invalid_request_error")).await?;
@@ -514,10 +565,14 @@ async fn handle<S: Socket>(sock: &mut S, key: &str, client: &reqwest::Client, ba
         }
     }
     let what = format!("{} {}", req.method, req.path.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
-    if !key.is_empty() && !req.keys.iter().any(|k| k == key) {
+    if !req.has_key(key) {
         let msg = if req.keys.is_empty() { "the API key is missing (Authorization: Bearer <key>)" } else { "wrong API key: use the one in Lumen, Settings, Phone & API" };
         reply_json(sock, 401, &error_body(msg, "authentication_error")).await?;
         return Ok(Some((what, 401)));
+    }
+    if key.is_empty() && req.is_from_a_website() {
+        reply_json(sock, 403, &error_body("this looks like a request from a website: set an API key in Lumen (Settings, Phone & API) and send it along", "authentication_error")).await?;
+        return Ok(Some((what, 403)));
     }
     if let Some(path) = req.path.strip_prefix("/lumen/") {
         if key.is_empty() {
@@ -689,7 +744,7 @@ mod tests {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 tokio::spawn(async move {
-                    let req = read_request(&mut s).await.unwrap();
+                    let req = read_request(&mut s, "").await.unwrap();
                     assert_eq!(req.keys, ["inner"], "the proxy sends llama-server's key, not the client's");
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     if body["messages"][0]["content"] != "hi" {
@@ -747,6 +802,36 @@ mod tests {
         assert_eq!(["1024x1024", "1536x1024", "1024x1792", "832x1216", "auto"].map(orientation), ["square", "landscape", "tall", "portrait", "square"]);
         assert_eq!(unchunk(b"3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n").unwrap().unwrap(), b"abcde");
         assert!(unchunk(b"3\r\nab").unwrap().is_none() && unchunk(b"zz\r\n").is_err());
+    }
+
+    fn ask(raw: &str, key: &str) -> Request {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut a, mut b) = tokio::io::duplex(1 << 16);
+            a.write_all(raw.as_bytes()).await.unwrap();
+            read_request(&mut b, key).await.map_err(|e| e.1).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_body_without_the_key_is_not_kept() {
+        let raw = |k: &str| format!("POST /v1/x HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer {k}\r\nContent-Length: 5\r\n\r\nhello");
+        assert_eq!(ask(&raw("secret"), "secret").body, b"hello");
+        let r = ask(&raw("secreT"), "secret");
+        assert!(r.body.is_empty() && !r.has_key("secret"));
+        assert!(!same_key("secret", "secre") && same_key("secret", "secret"));
+    }
+
+    #[test]
+    fn websites_cant_use_an_api_without_a_key() {
+        let web = |head: &str| ask(&format!("POST /v1/chat/completions HTTP/1.1\r\n{head}\r\nContent-Length: 2\r\n\r\n{{}}"), "").is_from_a_website();
+        assert!(web("Host: evil.example.com:1235\r\nContent-Type: application/json"), "a name that leads here");
+        assert!(web("Host: 127.0.0.1:1235\r\nOrigin: https://evil.example.com\r\nContent-Type: text/plain"), "a POST browsers don't ask about");
+        assert!(web("Host: 127.0.0.1:1235\r\nOrigin: null"));
+        for h in ["127.0.0.1:1235", "localhost:1235", "[::1]:1235", "host.docker.internal:1235", "mypc:1235"] {
+            assert!(!web(&format!("Host: {h}\r\nContent-Type: application/json")), "{h}");
+        }
+        assert!(!web("Host: localhost\r\nContent-Type: text/plain"), "a program, not a browser");
+        assert!(!web("Host: localhost\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json; charset=utf-8"));
     }
 
     /// The whole path with a real HTTP client: key check, model list, a streamed chat completion

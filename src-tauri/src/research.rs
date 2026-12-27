@@ -138,14 +138,10 @@ pub async fn run(app: &AppHandle, chat_id: &str, question: &str, think: bool, ca
         }
         // 3. read pages concurrently
         card.step(app, &state, "read", &format!("Reading {} pages", picked.len()), base_p + 0.1);
-        let st = state.clone();
         let pages: Vec<(crate::web::SearchHit, Option<crate::web::Page>)> = stream::iter(picked)
-            .map(|h| {
-                let st = st.clone();
-                async move {
-                    let p = crate::web::fetch(&st, &h.url).await.ok();
-                    (h, p)
-                }
+            .map(|h| async move {
+                let p = crate::web::fetch(&h.url, false).await.ok();
+                (h, p)
             })
             .buffer_unordered(4)
             .collect()

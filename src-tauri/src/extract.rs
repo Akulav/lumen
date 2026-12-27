@@ -66,14 +66,19 @@ fn extract_docx(path: &Path) -> Result<String> {
     let f = std::fs::File::open(path)?;
     let mut z = zip::ZipArchive::new(f)?;
     let mut xml = String::new();
-    z.by_name("word/document.xml")?.read_to_string(&mut xml)?;
+    // (a small file can unpack to gigabytes)
+    const MAX_XML: u64 = 100 << 20;
+    z.by_name("word/document.xml")?.take(MAX_XML + 1).read_to_string(&mut xml)?;
+    if xml.len() as u64 > MAX_XML {
+        return Err(anyhow!("the document is too large"));
+    }
     let xml = xml.replace("</w:p>", "\n").replace("<w:tab/>", "\t").replace("<w:br/>", "\n");
     static TAG_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]+>").unwrap());
     let text = TAG_RE.replace_all(&xml, "");
     Ok(text
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&apos;", "'"))
+        .replace("&apos;", "'")
+        .replace("&amp;", "&"))
 }

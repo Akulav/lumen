@@ -342,20 +342,37 @@ pub fn link_allowed(url: &str, links: &[String]) -> bool {
 pub fn is_local_address(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url.trim()) else { return false };
     let Some(host) = u.host_str() else { return false };
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    // ("localhost." with the root's dot is the same name)
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => is_local_ip(ip),
+        Err(_) => {
+            host == "localhost" || !host.contains('.') || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
+        }
+    }
+}
+
+pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
     let v4 = |ip: std::net::Ipv4Addr| {
         let o = ip.octets();
         ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || (o[0] == 100 && (64..128).contains(&o[1]))
     };
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => v4(ip),
-        Ok(std::net::IpAddr::V6(ip)) => {
+    match ip {
+        std::net::IpAddr::V4(ip) => v4(ip),
+        std::net::IpAddr::V6(ip) => {
             let first = ip.segments()[0];
             ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 || ip.to_ipv4_mapped().is_some_and(v4)
         }
-        Err(_) => {
-            host == "localhost" || !host.contains('.') || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|s| host.ends_with(s))
-        }
+    }
+}
+
+/// The text a file has before it is written over (None: there is no file). A file that isn't UTF-8 is refused: its
+/// content couldn't be kept for Undo.
+fn text_before(full: &Path, rel: &str) -> Result<Option<String>> {
+    match std::fs::read_to_string(full) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("{rel} exists but can't be replaced: it is not a UTF-8 text file ({e})")),
     }
 }
 
@@ -673,7 +690,7 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
             let p = need_project()?;
             let (full, rel) = resolve(Path::new(&p.folder), s(a, "path")?)?;
             let content = s(a, "content")?;
-            let old = std::fs::read_to_string(&full).ok();
+            let old = text_before(&full, &rel)?;
             if let Some(dir) = full.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -720,7 +737,8 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
         "fetch_url" => {
             let url = s(a, "url")?;
             let local = is_local_address(url);
-            if (!ctx.web || local) && !link_allowed(url, &conversation_links(&state, ctx.chat_id)?) {
+            let given = link_allowed(url, &conversation_links(&state, ctx.chat_id)?);
+            if (!ctx.web || local) && !given {
                 return Err(if local {
                     anyhow!("`{url}` is on this computer or the local network; such addresses open only when the user gives the link in a message.")
                 } else {
@@ -729,7 +747,7 @@ async fn run_inner(ctx: &ToolCtx<'_>, call_id: &str, name: &str, a: &Value) -> R
                     )
                 });
             }
-            let page = crate::web::fetch(&state, url).await?;
+            let page = crate::web::fetch(url, given).await?;
             let text: String = page.text.chars().take(24_000).collect();
             Ok(ToolOutput {
                 content: format!("# {}\n{}\n\n{}", page.title, page.url, text),
@@ -798,6 +816,18 @@ mod tests {
         assert!(ok("https://github.com:443/Akulav/ai-girlfriend/issues"), "the default port doesn't matter");
     }
 
+    /// Undo of a file whose old content couldn't be read used to delete it.
+    #[test]
+    fn a_file_that_cant_be_kept_is_not_written_over() {
+        let p = std::env::temp_dir().join(format!("lumen-before-{}", new_id()));
+        assert!(text_before(&p, "x").unwrap().is_none());
+        std::fs::write(&p, "old").unwrap();
+        assert_eq!(text_before(&p, "x").unwrap().as_deref(), Some("old"));
+        std::fs::write(&p, [0x63, 0x61, 0x66, 0xe9]).unwrap();
+        assert!(text_before(&p, "x").is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// A junction inside the project that points outside it must not let the model read or write there.
     #[cfg(windows)]
     #[test]
@@ -818,7 +848,7 @@ mod tests {
 
     #[test]
     fn local_addresses_are_recognised() {
-        for u in ["http://localhost:8080/x", "http://127.0.0.1/", "http://192.168.1.1/admin", "http://10.0.0.5", "http://[::1]:3000/", "http://169.254.169.254/latest", "http://router/", "http://nas.local/", "http://[::ffff:192.168.0.1]/"] {
+        for u in ["http://localhost:8080/x", "http://127.0.0.1/", "http://192.168.1.1/admin", "http://10.0.0.5", "http://[::1]:3000/", "http://169.254.169.254/latest", "http://router/", "http://nas.local/", "http://[::ffff:192.168.0.1]/", "http://localhost./", "http://127.1/"] {
             assert!(is_local_address(u), "{u}");
         }
         for u in ["https://github.com/a/b", "https://8.8.8.8/", "https://en.wikipedia.org/wiki/X", "not a url"] {
@@ -831,12 +861,11 @@ mod tests {
     #[test]
     #[ignore]
     fn live_link_fetch() {
-        let state = AppState::new().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let given = extract_links("Make it work like https://github.com/Akulav/lumen please.");
         for url in ["https://github.com/Akulav/lumen", "https://raw.githubusercontent.com/Akulav/lumen/main/.github/workflows/release.yml"] {
             assert!(link_allowed(url, &given), "{url}");
-            let page = rt.block_on(crate::web::fetch(&state, url)).unwrap();
+            let page = rt.block_on(crate::web::fetch(url, true)).unwrap();
             println!("--- {url}: title {:?}, {} chars\n{}\n", page.title, page.text.len(), page.text.chars().take(400).collect::<String>());
             assert!(page.text.len() > 1000, "readable text came back");
         }
