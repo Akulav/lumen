@@ -53,12 +53,22 @@ pub fn parse(src: &str) -> Vec<Block> {
         // fenced code
         if t.starts_with("```") || t.starts_with("~~~") {
             flush(&mut para, &mut out);
-            let fence = &t[..3];
-            let lang = t[3..].trim().to_string();
+            // (closed by a line of at least as many of the same character and nothing else; a fence inside a list is
+            // indented, and its code with it)
+            let mark = &t[..1];
+            let n = t.len() - t.trim_start_matches(mark).len();
+            let indent = line.len() - t.len();
+            let lang = t[n..].trim().to_string();
             let mut body = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with(fence) {
-                body.push(lines[i]);
+            while i < lines.len() {
+                let l = lines[i];
+                let end = l.trim();
+                if end.len() >= n && end.trim_start_matches(mark).is_empty() {
+                    break;
+                }
+                let lead = l.len() - l.trim_start_matches([' ', '\t']).len();
+                body.push(&l[lead.min(indent)..]);
                 i += 1;
             }
             i += 1;
@@ -130,7 +140,7 @@ pub fn parse(src: &str) -> Vec<Block> {
             while i < lines.len() {
                 let l = lines[i];
                 let lt = l.trim_start();
-                if lt.is_empty() || list_item(lt).is_some() || l.len() == lt.len() {
+                if lt.is_empty() || list_item(lt).is_some() || l.len() == lt.len() || lt.starts_with("```") || lt.starts_with("~~~") {
                     break;
                 }
                 text.push(' ');
@@ -171,7 +181,7 @@ fn is_rule(t: &str) -> bool {
 fn list_item(t: &str) -> Option<(String, &str)> {
     for b in ["- ", "* ", "+ "] {
         if let Some(rest) = t.strip_prefix(b) {
-            let rest = rest.strip_prefix("[ ] ").map(|r| ("☐", r)).or_else(|| rest.strip_prefix("[x] ").map(|r| ("☑", r)));
+            let rest = rest.strip_prefix("[ ] ").map(|r| ("☐", r)).or_else(|| rest.strip_prefix("[x] ").or(rest.strip_prefix("[X] ")).map(|r| ("☑", r)));
             return Some(match rest {
                 Some((m, r)) => (m.to_string(), r),
                 None => ("•".to_string(), &t[2..]),
@@ -240,7 +250,7 @@ pub fn inline(src: &str) -> Inline {
         if rest.starts_with('[') {
             if let Some(close) = find_matching(rest, '[', ']') {
                 if rest[close + 1..].starts_with('(') {
-                    if let Some(pc) = rest[close + 1..].find(')') {
+                    if let Some(pc) = find_matching(&rest[close + 1..], '(', ')') {
                         let label = inline(&rest[1..close]);
                         let url = rest[close + 2..close + 1 + pc].split_whitespace().next().unwrap_or("").to_string();
                         let s = out.text.len();
@@ -265,7 +275,7 @@ pub fn inline(src: &str) -> Inline {
             }
         }
         if (rest.starts_with("https://") || rest.starts_with("http://")) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
-            let end = rest.find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '>').unwrap_or(rest.len());
+            let end = bare_url_end(rest);
             let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
             let s = out.text.len();
             out.text.push_str(url);
@@ -315,6 +325,22 @@ pub fn inline(src: &str) -> Inline {
     }
     out.spans.sort_by_key(|(r, _)| r.start);
     out
+}
+
+/// Where a link written without markup ends: a ")" belongs to it only when it closes one inside (Wikipedia's
+/// "…/Rust_(programming_language)").
+fn bare_url_end(s: &str) -> usize {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ']' | '>' | '*' | '`' | '"' => return i,
+            c if c.is_whitespace() => return i,
+            _ => {}
+        }
+    }
+    s.len()
 }
 
 fn append(out: &mut Inline, other: Inline) {
@@ -557,6 +583,26 @@ mod tests {
         assert!(!i.spans.iter().any(|(_, s)| *s == Span::Italic), "no stray italics");
         assert_eq!(inline("costs $5 and $6").text, "costs $5 and $6");
         assert_eq!(inline("~~old~~ new").spans, vec![(0..3, Span::Strike)]);
+    }
+
+    #[test]
+    fn links_with_parentheses() {
+        let w = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(inline(&format!("see {w}.")).links[0].1, w);
+        assert_eq!(inline(&format!("(see {w})")).links[0].1, w);
+        assert_eq!(inline(&format!("[Rust]({w}) rocks")).links[0].1, w);
+        assert_eq!(inline("**https://a.b/c**").links[0].1, "https://a.b/c");
+    }
+
+    #[test]
+    fn fences_in_lists_and_long_fences() {
+        let b = parse("1. Run:\n   ```sh\n   ls\n     -l\n   ```\n2. Done\n- [X] yes");
+        assert_eq!(b[1], Block::Code { lang: "sh".into(), text: "ls\n  -l".into() });
+        assert!(matches!(&b[2], Block::Item(0, m, _) if m == "2."));
+        assert!(matches!(&b[3], Block::Item(0, m, t) if m == "☑" && t.text == "yes"));
+        let b = parse("````md\n```rust\nx\n```\n````\nafter");
+        assert_eq!(b[0], Block::Code { lang: "md".into(), text: "```rust\nx\n```".into() });
+        assert_eq!(b.len(), 2);
     }
 
     #[test]

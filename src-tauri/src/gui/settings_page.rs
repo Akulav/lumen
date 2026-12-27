@@ -353,7 +353,7 @@ impl Lumen {
         self.settings.api_key = get(self, "api_key").trim().to_string();
         match get(self, "api_port").trim().parse::<u16>() {
             Ok(p) if p >= 1024 => self.settings.api_port = p,
-            _ => self.toast("The API port must be a number from 1024 to 65535.", true),
+            _ => return self.toast("The API port must be a number from 1024 to 65535.", true),
         }
         // MCP servers: rows without a name are dropped; each named one needs a command or an address
         let mut servers = Vec::new();
@@ -606,6 +606,38 @@ impl Lumen {
                             ),
                     );
                 }
+                if busy || !has("models", current.id) {
+                    models = models.child(
+                        div().flex().child(
+                            widgets::icon_button("img-dl", "download", if busy { "Downloading…" } else { "Download the model now" }, Kind::Secondary, !busy, t).on_click(cx.listener(|me, _, _, cx| {
+                                    let app = me.app.clone();
+                                    let (m, l, backend) = {
+                                        let s = me.st.settings.read();
+                                        let m = crate::imagegen::find_model(&s.image_model);
+                                        let l = crate::imagegen::enabled_loras(&m, &s.image_loras);
+                                        (m, l, s.backend.clone())
+                                    };
+                                    let st = me.st.clone();
+                                    me.run(
+                                        cx,
+                                        async move {
+                                            let c = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                            crate::imagegen::ensure_runtime(&app, crate::imagegen::flavor(&backend), c.clone()).await.map_err(|e| e.to_string())?;
+                                            crate::imagegen::ensure_file(&app, m.repo, m.file, &crate::imagegen::checkpoint_path(&st, &m), m.name, c.clone()).await.map_err(|e| e.to_string())?;
+                                            for x in &l {
+                                                crate::imagegen::ensure_file(&app, x.repo, x.file, &crate::imagegen::lora_path(&st, x), x.name, c.clone()).await.map_err(|e| e.to_string())?;
+                                            }
+                                            Ok::<(), String>(())
+                                        },
+                                        |me, r, _| match r {
+                                            Ok(()) => me.toast("Image model ready", false),
+                                            Err(e) => me.toast(e, true),
+                                        },
+                                    );
+                                })),
+                        ),
+                    );
+                }
                 // LoRAs of the chosen model
                 let mut loras = widgets::card(t).child(widgets::section_title(t, "layers", format!("LoRAs for {}", current.name), "Small add-ons that change detail or speed; downloaded with the model"));
                 for (i, l) in current.loras.iter().enumerate() {
@@ -693,41 +725,6 @@ impl Lumen {
                                 })
                         ))
                         .child(note("Or say it in the chat: \"draw a fox and save it in D:\\Art\", \"put it on my desktop\"."))
-                        .into_any_element(),
-                    widgets::card(t)
-                        .child(widgets::section_title(t, "shield", "How it works", "Nothing to install or set up"))
-                        .child(note("The first picture downloads the image engine (stable-diffusion.cpp, ~30 MB) and the model (~7 GB). If the chat model and the image model don't fit in VRAM together, the chat model steps aside while the picture is made and loads again with your next message."))
-                        .child(note("Adult content between adults is allowed. Sexual or nude content involving minors is always refused."))
-                        .child(
-                            div().flex().gap(px(8.)).child(
-                                widgets::icon_button("img-dl", "download", if busy { "Downloading…" } else if has("models", current.id) { "Model downloaded" } else { "Download the model now" }, Kind::Secondary, !busy && !has("models", current.id), t).on_click(cx.listener(|me, _, _, cx| {
-                                    let app = me.app.clone();
-                                    let (m, l, backend) = {
-                                        let s = me.st.settings.read();
-                                        let m = crate::imagegen::find_model(&s.image_model);
-                                        let l = crate::imagegen::enabled_loras(&m, &s.image_loras);
-                                        (m, l, s.backend.clone())
-                                    };
-                                    let st = me.st.clone();
-                                    me.run(
-                                        cx,
-                                        async move {
-                                            let c = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                                            crate::imagegen::ensure_runtime(&app, crate::imagegen::flavor(&backend), c.clone()).await.map_err(|e| e.to_string())?;
-                                            crate::imagegen::ensure_file(&app, m.repo, m.file, &crate::imagegen::checkpoint_path(&st, &m), m.name, c.clone()).await.map_err(|e| e.to_string())?;
-                                            for x in &l {
-                                                crate::imagegen::ensure_file(&app, x.repo, x.file, &crate::imagegen::lora_path(&st, x), x.name, c.clone()).await.map_err(|e| e.to_string())?;
-                                            }
-                                            Ok::<(), String>(())
-                                        },
-                                        |me, r, _| match r {
-                                            Ok(()) => me.toast("Image model ready", false),
-                                            Err(e) => me.toast(e, true),
-                                        },
-                                    );
-                                })),
-                            ),
-                        )
                         .into_any_element(),
                 ]
             }
@@ -887,11 +884,7 @@ impl Lumen {
                                         cx.notify();
                                     })))
                                     .child(widgets::icon_button(("proj-del", i), "trash", "", Kind::Ghost, true, t).tooltip(widgets::tip(vec!["Remove the project".into(), "Its chats stay; the folder is not touched".into()], t.dark)).on_click(cx.listener(move |me, _, _, cx| {
-                                        if let Err(e) = commands::delete_project(State(&me.st), pid2.clone()) {
-                                            me.toast(e, true);
-                                        }
-                                        me.refresh_lists();
-                                        me.reload_settings_fields(cx);
+                                        me.confirm_delete = Some(("project".into(), pid2.clone()));
                                         cx.notify();
                                     }))),
                             )
@@ -954,7 +947,7 @@ impl Lumen {
         let tab = self.settings_tab;
         let body = self.settings_cards(tab, window, cx);
         // cards side by side where they fit: rows fill the page, cards in a row are equally tall
-        // (images: the model list on the left, LoRAs and quality stacked beside it, how it works below)
+        // (images: the model list on the left, LoRAs, quality and saving stacked beside it)
         let spans: &[(u16, u16)] = match tab {
             "chat" | "system" | "tools" => &[(1, 1), (1, 1)],
             "images" => &[(1, 3), (1, 1), (1, 1), (1, 1)],
@@ -1127,8 +1120,10 @@ impl Lumen {
                         .child(shortcut("Shift+Enter", "New line"))
                         .child(shortcut("Esc", "Stop the reply / close a menu"))
                         .child(shortcut("Ctrl+N", "New chat"))
+                        .child(shortcut("Ctrl+K", "Search the chats"))
                         .child(shortcut("Ctrl+,", "Settings"))
-                        .child(shortcut("Ctrl+A, Ctrl+C/X/V", "Select all, copy, cut, paste in a text box")),
+                        .child(shortcut("Ctrl+Z, Ctrl+Y", "Undo, redo in a text box"))
+                        .child(shortcut("Ctrl+V", "Paste text or a picture")),
                 ),
         )
     }

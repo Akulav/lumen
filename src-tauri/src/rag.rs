@@ -382,6 +382,10 @@ fn known_files(state: &AppState, pid: &str) -> Result<HashMap<String, (i64, u64)
 /// files right away, their vectors after that; a lot in the background.
 pub async fn freshen(app: &AppHandle, p: &Project) {
     let state = app.state::<Arc<AppState>>().inner().clone();
+    // (an unplugged drive or a renamed folder is not a project whose files were all deleted)
+    if !Path::new(&p.folder).is_dir() {
+        return;
+    }
     if let Err(e) = crate::map::current(&state, p).await {
         state.log(format!("[map] {}: {e}", p.name));
     }
@@ -435,6 +439,9 @@ pub async fn freshen(app: &AppHandle, p: &Project) {
 }
 
 async fn index_inner(app: &AppHandle, state: &Arc<AppState>, pid: &str, folder: PathBuf, read: &AtomicBool) -> Result<()> {
+    if !folder.is_dir() {
+        return Err(anyhow::anyhow!("The project's folder is not there: {}", folder.display()));
+    }
     emit_progress(app, pid, "scan", 0, 0, json!({}));
     let f2 = folder.clone();
     let files = tokio::task::spawn_blocking(move || walk(&f2)).await?;

@@ -543,7 +543,7 @@ the context), `ask` (a command that waits for your OK, or `null`) and `items`. E
 | `work` | `tools` (names of the tools used), `secs` (time spent thinking) |
 | `images` | `id`, `model`, `images` with `file`, `name`, `width`, `height`, `seed`, `prompt`, `negative` |
 | `research` | `state`, `progress`, `step`, `sources` (how many) |
-| `note`, `error` | `text` |
+| `note`, `error` | `text`; an `error` with `unsent: true` is a message that was not stored: send it again |
 
 **The live stream** sends one JSON object per line (`application/x-ndjson`), with empty lines in between to keep the connection open:
 

@@ -61,7 +61,8 @@ impl Selection {
     /// Makes `text` selectable; `key` must be unique in the thread and the same in every frame.
     pub fn styled(&self, key: impl Into<SharedString>, text: impl Into<SharedString>, gap: Gap, marker: &str, highlights: Vec<(Range<usize>, HighlightStyle)>) -> StyledText {
         let text = text.into();
-        let styled = StyledText::new(text.clone()).with_highlights(highlights);
+        // (bold with code or a link inside overlaps, and overlapping ranges garble the styles: one style per piece)
+        let styled = StyledText::new(text.clone()).with_highlights(gpui::combine_highlights(highlights, []));
         self.0.pieces.borrow_mut().push(Piece { key: key.into(), text, marker: marker.to_string(), gap, layout: styled.layout().clone() });
         styled
     }

@@ -48,7 +48,7 @@ impl Lumen {
         let chat_id = o.chat.id.clone();
         self.composer.take();
         let attachments = std::mem::take(&mut self.attachments);
-        commands::send_message(self.app.clone(), chat_id, text, self.think, self.web, self.research, Some(attachments));
+        commands::send_message(self.app.clone(), chat_id, text, self.think, self.web, self.research, Some(attachments), true);
         self.research = false;
         self.stick_bottom = true;
         self.chat_scroll.scroll_to_bottom();
@@ -56,12 +56,13 @@ impl Lumen {
     }
 
     pub fn finish_edit(&mut self, cx: &mut Context<Self>) {
-        let (Some((mid, e)), Some(o)) = (self.editing.take(), self.open.as_ref()) else { return };
+        let (Some((mid, e)), Some(o)) = (self.editing.as_ref(), self.open.as_ref()) else { return };
         let text = e.text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if let Err(err) = commands::edit_and_resend(self.app.clone(), State(&self.st), o.chat.id.clone(), mid, text, self.think, self.web) {
+        if let Err(err) = commands::edit_and_resend(self.app.clone(), State(&self.st), o.chat.id.clone(), mid.clone(), text, self.think, self.web) {
+            // (the box stays open: what was written must not be lost)
             self.toast(err, true);
         } else if let Some(id) = self.open.as_ref().map(|o| o.chat.id.clone()) {
             self.open_chat(&id, cx);
@@ -714,7 +715,7 @@ impl Lumen {
                     .gap(px(2.))
                     .invisible()
                     .group_hover("user", |s| s.visible())
-                    .child(small_action("copy-u", &m.id, "copy", "Copy", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))))
+                    .child(copy_action("copy-u", &m.id, "Copy", content, t))
                     .when(last, |d| {
                         d.child(small_action("edit-u", &mid, "edit", "Edit and send again", t).on_click(cx.listener(move |me, _, window, cx| {
                             let text = me.open.as_ref().and_then(|o| o.messages.iter().find(|x| x.id == mid2)).map(|x| x.content.clone()).unwrap_or_default();
@@ -790,7 +791,7 @@ impl Lumen {
                     .items_center()
                     .gap(px(2.))
                     .when(!last && !speaking, |d| d.invisible().group_hover("asst", |s| s.visible()))
-                    .child(small_action("copy-a", &m.id, "copy", "Copy", t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(content.clone()))))
+                    .child(copy_action("copy-a", &m.id, "Copy", content, t))
                     .child(small_action("speak", &m.id, if speaking { "stop" } else { "speaker" }, if speaking { "Stop reading" } else { "Read aloud" }, t).on_click(cx.listener({
                         let id = id.clone();
                         move |me, _, _, cx| {
@@ -985,9 +986,10 @@ impl Lumen {
                 .bg(gpui::Rgba { a: 0.07, ..t.bad })
                 .border_1()
                 .border_color(gpui::Rgba { a: 0.35, ..t.bad })
-                .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(icon("warn", 16., t.bad)).child("The reply stopped with an error"))
+                .child(div().flex().items_center().gap(px(8.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(icon("warn", 16., t.bad)).child(if meta["unsent"] == true { "A message was not sent" } else { "The reply stopped with an error" }))
                 .child(div().w_full().text_size(px(13.)).line_height(px(20.)).text_color(t.text2).child(self.sel.text(format!("err-{}", m.id), brief)))
                 .when(retry || more, |d| {
+                    let retry = retry && meta["unsent"] != true;
                     d.child(div().flex().gap(px(8.)).when(retry, |d| d.child(widgets::icon_button(SharedString::from(format!("retry-{}", m.id)), "refresh", "Try again", Kind::Secondary, true, t).on_click(cx.listener(|me, _, _, cx| {
                         me.regenerate();
                         cx.notify();
@@ -1176,7 +1178,7 @@ impl Lumen {
                         .gap(px(6.))
                         .child(
                             widgets::icon_button("attach", "clip", "", Kind::Ghost, true, t)
-                                .tooltip(widgets::tip(vec!["Attach files or images".into(), "Text, code, PDF, DOCX; images need a vision model".into()], t.dark))
+                                .tooltip(widgets::tip(vec!["Attach files or images".into(), "Text, code, PDF, DOCX; images need a vision model".into(), "Ctrl+V pastes a picture".into()], t.dark))
                                 .on_click(cx.listener(|me, _, _, cx| {
                                     me.run(cx, async { commands::pick_files().await }, |me, files, _| {
                                         for p in files.unwrap_or_default() {
@@ -1203,7 +1205,7 @@ impl Lumen {
                         .when(busy, |d| {
                             d.child(
                                 widgets::icon_button("stop", "stop", "Stop", Kind::Secondary, true, t)
-                                    .tooltip(widgets::tip(vec!["Stop the reply".into(), "Esc (also drops queued messages)".into()], t.dark))
+                                    .tooltip(widgets::tip(vec!["Stop the reply".into(), "Esc (queued messages go back to the message box)".into()], t.dark))
                                     .on_click(cx.listener(|me, _, _, cx| {
                                         if let Some(o) = &me.open {
                                             commands::stop_generation(State(&me.st), o.chat.id.clone());
@@ -1386,7 +1388,7 @@ impl Lumen {
             })
             .collect();
         [
-            small_action("img-copy", id, "copy", if images.len() > 1 { "Copy the prompts and negative prompts" } else { "Copy the prompt and negative prompt" }, t).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))),
+            copy_action("img-copy", id, if images.len() > 1 { "Copy the prompts and negative prompts" } else { "Copy the prompt and negative prompt" }, all, t),
             small_action("img-folder", id, "folder", "Show in its folder", t).on_click(move |_, _, _| {
                 let _ = commands::open_path(dir.clone());
             }),
@@ -1618,6 +1620,12 @@ fn small_action(prefix: &str, id: &str, name: &'static str, tip: &str, t: Theme)
         .child(icon(name, 15., t.text3))
 }
 
+/// A copy button: a check for a moment after a click.
+fn copy_action(prefix: &str, id: &str, tip: &str, text: String, t: Theme) -> gpui::Stateful<gpui::Div> {
+    let key = format!("{prefix}-{id}");
+    small_action(prefix, id, if widgets::copied(&key) { "check" } else { "copy" }, tip, t).on_click(move |_, window, cx| widgets::copy(&key, text.clone(), window, cx))
+}
+
 /// Styled text for one line of inline markdown; links open in the browser.
 fn inline_el(inl: &Inline, t: Theme, id: SharedString, size: f32, sel: &Selection, gap: Gap, marker: &str) -> AnyElement {
     let mut hl = Vec::new();
@@ -1690,6 +1698,8 @@ fn render_blocks(blocks: &[Block], t: Theme, key: &str, sel: &Selection) -> impl
             Block::Math(m) => div().flex().justify_center().py(px(6.)).px(px(12.)).rounded(px(10.)).bg(t.surface).text_size(px(16.)).text_color(t.text).italic().cursor_text().child(sel.styled(id, m.clone(), Gap::Paragraph, "", Vec::new())).into_any_element(),
             Block::Code { lang, text } => {
                 let copy = text.clone();
+                let copy_key = format!("copy-{key}-{i}");
+                let done = widgets::copied(&copy_key);
                 let label = if lang == "mermaid" { "diagram (mermaid source)".to_string() } else if lang.is_empty() { "code".into() } else { lang.clone() };
                 div()
                     .flex()
@@ -1719,9 +1729,9 @@ fn render_blocks(blocks: &[Block], t: Theme, key: &str, sel: &Selection) -> impl
                                     .gap(px(4.))
                                     .cursor_pointer()
                                     .hover(|s| s.opacity(0.7))
-                                    .child(icon("copy", 12., t.text3))
-                                    .child("Copy")
-                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                                    .child(icon(if done { "check" } else { "copy" }, 12., t.text3))
+                                    .child(if done { "Copied" } else { "Copy" })
+                                    .on_click(move |_, window, cx| widgets::copy(&copy_key, copy.clone(), window, cx)),
                             ),
                     )
                     // (wrapped, not scrolled sideways: inside a horizontal scroller the text was measured as one

@@ -197,7 +197,10 @@ pub fn set_chat_project(state: S, id: String, project_id: Option<String>) -> R<(
 
 pub fn delete_chat(state: S, id: String) -> R<()> {
     chat::stop(&state, &id);
-    state.db.delete_chat(&id).map_err(e)
+    let files = chat::image_files(&state.db.messages(&id).unwrap_or_default());
+    state.db.delete_chat(&id).map_err(e)?;
+    chat::drop_files(&state, files);
+    Ok(())
 }
 
 /// Deletes one question and its whole answer (tool steps included). Returns the chat's new context
@@ -211,14 +214,19 @@ pub fn delete_exchange(state: S, chat_id: String, message_id: String) -> R<u32> 
     if m.role != "user" {
         return Err("only a question (with its answer) can be deleted".into());
     }
+    let end = msgs.iter().filter(|x| x.role == "user" && x.seq > m.seq).map(|x| x.seq).min().unwrap_or(i64::MAX);
+    let gone: Vec<_> = msgs.iter().filter(|x| x.seq >= m.seq && x.seq < end).cloned().collect();
     state.db.delete_exchange(&chat_id, m.seq).map_err(e)?;
+    chat::drop_files(&state, chat::image_files(&gone));
     chat::refresh_ctx_estimate(&state, &chat_id).map_err(e)
 }
 
-pub fn send_message(app: AppHandle, chat_id: String, text: String, think: bool, web: bool, research: bool, attachments: Option<Vec<chat::Attachment>>) {
+/// `restore`: sent from the window, which takes a message back that can't be sent.
+#[allow(clippy::too_many_arguments)]
+pub fn send_message(app: AppHandle, chat_id: String, text: String, think: bool, web: bool, research: bool, attachments: Option<Vec<chat::Attachment>>, restore: bool) {
     crate::host::async_runtime::spawn(async move {
         let attachments = attachments.unwrap_or_default();
-        let _ = chat::send(app, SendOpts { chat_id, text, think, web, research, attachments, keep: None }).await;
+        let _ = chat::send(app, SendOpts { chat_id, text, think, web, research, attachments, keep: None, restore }).await;
     });
 }
 
@@ -245,7 +253,7 @@ pub fn edit_and_resend(app: AppHandle, state: S, chat_id: String, message_id: St
     let keep = Some(m.meta.clone());
     chat::truncate(&state, &chat_id, m.seq).map_err(e)?;
     crate::host::async_runtime::spawn(async move {
-        let _ = chat::send(app, SendOpts { chat_id, text, think, web, research, attachments: vec![], keep }).await;
+        let _ = chat::send(app, SendOpts { chat_id, text, think, web, research, attachments: vec![], keep, restore: false }).await;
     });
     Ok(())
 }

@@ -462,15 +462,20 @@ pub fn undo(state: &AppState, backup_id: &str) -> Result<String> {
         return Err(anyhow!("bad id"));
     }
     let p = state.paths.backups.join(format!("{backup_id}.json"));
-    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+    let Ok(rec) = std::fs::read_to_string(&p) else {
+        return Err(anyhow!("This change was already undone."));
+    };
+    let rec: Value = serde_json::from_str(&rec)?;
     let path = PathBuf::from(rec["path"].as_str().unwrap_or_default());
-    if rec["existed"].as_bool().unwrap_or(false) {
-        std::fs::write(&path, rec["content"].as_str().unwrap_or(""))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let existed = rec["existed"].as_bool().unwrap_or(false);
+    if existed {
+        std::fs::write(&path, rec["content"].as_str().unwrap_or("")).map_err(|e| anyhow!("{name} can't be written back: {e}"))?;
     } else {
         let _ = std::fs::remove_file(&path);
     }
     let _ = std::fs::remove_file(p);
-    Ok(path.to_string_lossy().into())
+    Ok(if existed { format!("{name} is back to how it was before this change") } else { format!("Removed {name}, which this change had created") })
 }
 
 fn diff_display(rel: &str, old: &str, new: &str, created: bool, backup_id: &str) -> (Value, String) {

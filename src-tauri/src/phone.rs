@@ -209,7 +209,7 @@ pub fn route(app: &AppHandle, method: &str, path: &str, body: &[u8]) -> Reply {
                 return fail(400, "the message is empty");
             }
             let research = input["research"].as_bool().unwrap_or(false);
-            commands::send_message(app.clone(), id.to_string(), text, think, web, research, Some(attachments));
+            commands::send_message(app.clone(), id.to_string(), text, think, web, research, Some(attachments), false);
             Reply::Json(200, json!({"ok": true}))
         }
         ("POST", ["chats", id, "confirm"]) => answer(st, id, &input),
@@ -410,7 +410,7 @@ fn view(messages: &[Message]) -> Vec<Value> {
             }
             "tool" => work(&mut out, Some(&m.meta["name"]), 0),
             "event" => match (m.meta["kind"].as_str(), m.meta["state"].as_str()) {
-                (Some("error"), _) => out.push(json!({"k": "error", "id": m.id, "text": crate::server::brief(m.meta["error"].as_str().unwrap_or(""))})),
+                (Some("error"), _) => out.push(json!({"k": "error", "id": m.id, "unsent": m.meta["unsent"] == true, "text": crate::server::brief(m.meta["error"].as_str().unwrap_or(""))})),
                 (Some("compress"), Some("running")) => out.push(json!({"k": "note", "text": "Summarizing earlier messages to make room…"})),
                 (Some("compress"), Some("done")) => out.push(json!({"k": "note", "text": "Earlier messages were summarized to make room"})),
                 (Some("research"), state) => {

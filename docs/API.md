@@ -118,6 +118,7 @@ in `Applications/`, a build from source).
 | `models/`, `models/embedding/` | GGUF chat models, and embedding models for project search |
 | `data/lumen.db` | SQLite (WAL): projects, chats, messages (user, assistant, tool and event rows with JSON metadata), indexed files and chunks with optional embeddings, speed stats |
 | `data/settings.json` | Settings, including the Local API, search provider and MCP configuration |
+| `data/window.json` | Where the window was: position, size, maximised |
 | `data/attachments/`, `data/backups/` | Images and files in chats; database backups |
 | `logs/` | `lumen.log` and `lumen.old.log` |
 

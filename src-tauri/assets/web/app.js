@@ -170,7 +170,7 @@ function build(x){
     x.text?h('div.bub',null,x.text):null,
     x.id?h('div.acts',null,copier('Copy the message',x.text),ib('edit','Edit and send again',e=>edit(e.currentTarget.closest('.it'),x))):null);
   if(x.k==='images'){const one=x.images.length===1;return h('div.it',null,pictures(x.images,x),h('div.acts',null,x.images[0]&&x.images[0].prompt?copier('Copy the prompt'+(one?'':'s'),x.images.map(i=>promptText(i,x.model)).join('\n\n')):null,ib('save',one?'Save the picture':'Save the pictures',()=>x.images.forEach((i,n)=>setTimeout(()=>savePic(i),n*300)))))}
-  if(x.k==='error')return h('div.it.err',{},h('b',null,'The reply stopped'),x.text+'\n',h('button.plain',{type:'button',onclick:()=>again()},ic('again'),'Try again'));
+  if(x.k==='error')return h('div.it.err',{},h('b',null,x.unsent?'Your message was not sent':'The reply stopped'),x.text+'\n',x.unsent?null:h('button.plain',{type:'button',onclick:()=>again()},ic('again'),'Try again'));
   if(x.k==='note')return h('div.it.note',null,x.text);
   if(x.k==='research'){const run=x.state==='running',pc=Math.round((x.progress||0)*100);return h('div.it.work'+(run?'.now':''),null,run?h('span.pulse'):ic('telescope'),run?(x.step||'Researching')+' · '+pc+'%':x.state==='done'?'Researched'+(x.sources?' · '+x.sources+(x.sources===1?' source':' sources'):''):'The research stopped',run?bar(pc/100):null)}
   if(x.k==='now'){const t=h('time');const e=h('div.it.work.now',{},h('span.pulse'),h('span',null,x.text),t,x.frac!=null?bar(x.frac):null);e._time=t;return e}

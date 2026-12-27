@@ -462,7 +462,11 @@ impl AppState {
     pub fn save_settings(&self) {
         let s = self.settings.read().clone();
         if let Ok(txt) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(self.paths.data.join("settings.json"), txt);
+            // (written beside it first: a crash or a full disk in the middle must not leave half a file)
+            let (path, tmp) = (self.paths.data.join("settings.json"), self.paths.data.join("settings.json.new"));
+            if let Err(e) = std::fs::write(&tmp, txt).and_then(|_| std::fs::rename(&tmp, &path)) {
+                self.log(format!("[settings] could not be saved: {e}"));
+            }
         }
     }
 
@@ -557,7 +561,16 @@ pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 pub const LUMEN_UA: &str = concat!("Lumen/", env!("CARGO_PKG_VERSION"), " (local desktop AI assistant; llama.cpp)");
 
 fn load_settings(paths: &Paths) -> Settings {
-    let mut s: Settings = std::fs::read_to_string(paths.data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let path = paths.data.join("settings.json");
+    let mut s: Settings = match std::fs::read_to_string(&path).ok().map(|t| serde_json::from_str(&t)) {
+        Some(Ok(s)) => s,
+        Some(Err(_)) => {
+            // (unreadable: start fresh, but keep the old file for the user)
+            let _ = std::fs::copy(&path, paths.data.join("settings.broken.json"));
+            Settings::default()
+        }
+        None => Settings::default(),
+    };
     s.upgrade();
     s
 }

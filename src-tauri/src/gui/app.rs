@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
+    canvas, div, img, prelude::*, px, ClipboardEntry, ClipboardItem, Context, ElementInputHandler, FontWeight, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -86,6 +86,12 @@ pub struct Lumen {
     pub projects: Vec<Project>,
     pub search: Editor,
     pub search_hits: Option<HashSet<String>>,
+    /// how many chats the sidebar lists before "Show older chats"
+    chats_shown: usize,
+    /// local time minus UTC, for "Today" and "Yesterday"
+    tz_ms: i64,
+    /// the window moved or changed size and that isn't saved yet
+    moved: Option<Instant>,
 
     // chat
     pub open: Option<OpenChat>,
@@ -94,6 +100,10 @@ pub struct Lumen {
     pub web: bool,
     pub research: bool,
     pub attachments: Vec<crate::chat::Attachment>,
+    /// what is written but not sent in the other chats
+    pub drafts: HashMap<String, (String, Vec<crate::chat::Attachment>)>,
+    /// the part of the focused text box still being composed, in UTF-16 units (input.rs)
+    pub composing: Option<std::ops::Range<usize>>,
     pub live: Option<Live>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
@@ -179,6 +189,14 @@ impl Lumen {
         })
         .detach();
 
+        // the window opens next time where it was left
+        cx.observe_window_bounds(window, |me, _, _| me.moved = Some(Instant::now())).detach();
+        let dir = st.paths.data.clone();
+        window.on_window_should_close(cx, move |window, _| {
+            super::save_place(&dir, window);
+            true
+        });
+
         // the backend's events, as they come (no polling)
         cx.spawn_in(window, async move |this, cx| {
             let mut rx = rx;
@@ -206,9 +224,14 @@ impl Lumen {
             projects: Vec::new(),
             search: Editor::new(cx, "Search chats", false),
             search_hits: None,
+            chats_shown: CHATS_SHOWN,
+            tz_ms: 0,
+            moved: None,
             open: None,
             composer: Editor::new(cx, "Message Lumen…  (Enter sends, Shift+Enter: new line)", true),
             attachments: Vec::new(),
+            drafts: HashMap::new(),
+            composing: None,
             live: None,
             confirm: None,
             notice: None,
@@ -284,10 +307,14 @@ impl Lumen {
         }
         // a heartbeat for what has no event: toasts leaving, read-aloud ending, and the soft pulse and the seconds
         // of a running step (a slow beat: redrawing at the screen's full rate would take GPU time from the model)
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(80)).await;
-            let alive = this.update(cx, |me, cx| {
+            let alive = this.update_in(cx, |me, window, cx| {
                 let now = Instant::now();
+                if me.moved.is_some_and(|m| m.elapsed() > Duration::from_secs(1)) {
+                    me.moved = None;
+                    super::save_place(&me.st.paths.data, window);
+                }
                 let leaving = me.toasts.iter().any(|t| t.until < now + TOAST_FADE);
                 me.toasts.retain(|t| t.until > now);
                 let was = me.speaking.is_some();
@@ -347,6 +374,7 @@ impl Lumen {
         self.chats = st.db.all_chats().unwrap_or_default();
         self.chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
         self.projects = st.db.projects().unwrap_or_default();
+        self.tz_ms = utc_offset_ms();
     }
 
     pub fn refresh_models(&mut self) {
@@ -371,6 +399,7 @@ impl Lumen {
             tps: l.get("tps").and_then(Value::as_f64).unwrap_or(0.0),
             tool: l.get("tool").filter(|t| !t.is_null()).cloned(),
         });
+        self.switch_draft(id);
         self.open = Some(OpenChat { chat, messages, busy: v["busy"].as_bool().unwrap_or(false), queued: self.st.queued.lock().get(id).map(|q| q.iter().map(|m| m.text.clone()).collect()).unwrap_or_default() });
         // (a question asked while another chat was open is still waiting)
         self.confirm = self.st.approvals.lock().iter().find(|(_, a)| a.chat_id == id).map(|(k, a)| Confirm { id: k.clone(), scope: a.scope.clone(), command: a.command.clone(), cwd: a.cwd.clone() });
@@ -389,12 +418,44 @@ impl Lumen {
         cx.notify();
     }
 
+    /// Each chat keeps its own unsent text and files. (Written with no chat open, they go to the one that opens.)
+    fn switch_draft(&mut self, to: &str) {
+        let empty = self.composer.text.trim().is_empty() && self.attachments.is_empty();
+        let from = self.open.as_ref().map(|o| o.chat.id.clone());
+        if from.as_deref() == Some(to) || (from.is_none() && !empty) {
+            return;
+        }
+        let left = (self.composer.take(), std::mem::take(&mut self.attachments));
+        if let Some(from) = from.filter(|_| !empty) {
+            self.drafts.insert(from, left);
+        }
+        if let Some((text, files)) = self.drafts.remove(to) {
+            self.composer.set(text);
+            self.attachments = files;
+        }
+    }
+
+    /// A message that could not be sent, back in its chat's message box (before what was written there since).
+    fn put_back(&mut self, chat_id: &str, text: &str, files: Vec<crate::chat::Attachment>) {
+        let join = |old: &str| [text.trim(), old.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+        if self.open.as_ref().is_some_and(|o| o.chat.id == chat_id) {
+            let all = join(&self.composer.text);
+            self.composer.set(all);
+            self.attachments.splice(0..0, files);
+        } else {
+            let d = self.drafts.entry(chat_id.to_string()).or_default();
+            d.0 = join(&d.0);
+            d.1.splice(0..0, files);
+        }
+    }
+
     pub fn new_chat(&mut self, project_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         // an empty chat is reused instead of piling up "New chat" entries
         if let Some(o) = &self.open {
             if o.messages.is_empty() && o.chat.project_id == project_id {
                 self.page = Page::Chat;
                 window.focus(&self.composer.focus);
+                cx.notify();
                 return;
             }
         }
@@ -454,6 +515,8 @@ impl Lumen {
                 "index-progress" => {
                     if ev.payload["phase"] == "done" {
                         self.toast("Project indexed", false);
+                    } else if let Some(e) = ev.payload["error"].as_str() {
+                        self.toast(e, true);
                     }
                 }
                 "map-progress" => {
@@ -543,6 +606,13 @@ impl Lumen {
         if kind == "title" || kind == "busy" {
             self.refresh_lists();
         }
+        if kind == "unsent" {
+            self.put_back(&chat_id, p["text"].as_str().unwrap_or_default(), serde_json::from_value(p["attachments"].clone()).unwrap_or_default());
+            if let Some(e) = p["error"].as_str() {
+                self.toast(format!("Your message was not sent; it is back in the message box. {e}"), true);
+            }
+            return;
+        }
         let Some(open) = self.open.as_mut().filter(|o| o.chat.id == chat_id) else { return };
         match kind.as_str() {
             "busy" => {
@@ -629,7 +699,11 @@ impl Lumen {
             }
             "assistant_done" => {
                 if let Ok(m) = serde_json::from_value::<Message>(p["message"].clone()) {
-                    open.messages.push(m);
+                    // (already there when the chat was opened just as the reply was stored)
+                    match open.messages.iter_mut().find(|x| x.id == m.id) {
+                        Some(x) => *x = m,
+                        None => open.messages.push(m),
+                    }
                 }
                 if let Some(u) = p["ctx_used"].as_u64() {
                     open.chat.ctx_used = u as _;
@@ -738,17 +812,88 @@ impl Lumen {
         }
     }
 
+    /// The text box that gets the keyboard, and its name. Only one that is on screen: a box of another page keeps the
+    /// focus, but must not take what is typed.
+    pub fn focused_editor(&mut self, window: &Window) -> Option<(&'static str, &mut Editor)> {
+        // (dialogs are modal: nothing behind them gets keys)
+        if self.confirm_delete.is_some() {
+            return None;
+        }
+        if let Some(p) = self.new_project.as_mut() {
+            return Some(("project", &mut p.name));
+        }
+        if self.search.focus.is_focused(window) {
+            return Some(("search", &mut self.search));
+        }
+        match self.page {
+            Page::Chat => {
+                if let Some(r) = self.renaming.as_mut().filter(|e| e.focus.is_focused(window)) {
+                    return Some(("rename", r));
+                }
+                if let Some((_, e)) = self.editing.as_mut().filter(|(_, e)| e.focus.is_focused(window)) {
+                    return Some(("edit", e));
+                }
+                self.composer.focus.is_focused(window).then_some(("composer", &mut self.composer))
+            }
+            Page::Models => self.hf_query.focus.is_focused(window).then_some(("hf", &mut self.hf_query)),
+            Page::Engine | Page::Settings => {
+                let more = self
+                    .assistant_edits
+                    .iter_mut()
+                    .flat_map(|a| [&mut a.name, &mut a.instructions])
+                    .chain(self.mcp_edits.iter_mut().flat_map(|m| [&mut m.name, &mut m.target, &mut m.env]))
+                    .chain(self.project_edits.iter_mut().map(|(_, e)| e));
+                self.fields.values_mut().chain(more).find(|e| e.focus.is_focused(window)).map(|e| ("settings", e))
+            }
+            Page::About => None,
+        }
+    }
+
+    /// The text of that box changed (a key, typing, a paste).
+    pub fn text_changed(&mut self, which: &str) {
+        match which {
+            "search" => self.update_search(),
+            "settings" => self.settings_dirty = true,
+            _ => {}
+        }
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_mouse();
         let k = &ev.keystroke;
-        let cmd = k.modifiers.control || k.modifiers.platform;
-        // global shortcuts
-        if cmd && k.key == "n" && self.new_project.is_none() {
-            self.new_chat(None, window, cx);
+        let cmd = widgets::is_cmd(k);
+        if let Some((kind, id)) = self.confirm_delete.clone() {
+            match k.key.as_str() {
+                "enter" => self.delete_confirmed(&kind, &id, cx),
+                "escape" => self.confirm_delete = None,
+                _ => {}
+            }
+            // (Alt+F4 still closes the window)
+            if !k.modifiers.alt {
+                cx.stop_propagation();
+            }
+            cx.notify();
             return;
         }
-        if cmd && k.key == "," && self.new_project.is_none() {
-            self.page = Page::Settings;
+        // global shortcuts
+        if cmd && self.new_project.is_none() && matches!(k.key.as_str(), "n" | "," | "k") {
+            match k.key.as_str() {
+                "n" => self.new_chat(None, window, cx),
+                "k" => {
+                    window.focus(&self.search.focus);
+                    self.search.select_all();
+                }
+                _ => self.page = Page::Settings,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if k.key == "escape" && self.new_project.is_none() && self.search.focus.is_focused(window) {
+            self.search.take();
+            self.update_search();
+            window.focus(&self.composer.focus);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -757,7 +902,7 @@ impl Lumen {
                 cx.notify();
                 return;
             }
-            if self.confirm_delete.take().is_some() || self.assistant_menu || self.renaming.is_some() || self.editing.is_some() {
+            if self.assistant_menu || self.renaming.is_some() || self.editing.is_some() {
                 self.assistant_menu = false;
                 self.renaming = None;
                 self.editing = None;
@@ -772,50 +917,24 @@ impl Lumen {
             }
         }
         // the focused editor gets the key
-        let paste = if cmd && k.key == "v" { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
+        let clip = if cmd && k.key == "v" { cx.read_from_clipboard() } else { None };
+        let paste = clip.as_ref().and_then(|c| c.text());
         let mut copy = None;
-        let mut result = None;
-        let mut which = "";
-        if let Some(p) = self.new_project.as_mut() {
-            // (the dialog is modal: nothing behind it gets keys)
-            result = Some(p.name.key(k, paste.clone(), &mut copy));
-            which = "project";
-        } else if let Some(r) = self.renaming.as_mut().filter(|e| e.focus.is_focused(window)) {
-            result = Some(r.key(k, paste.clone(), &mut copy));
-            which = "rename";
-        } else if let Some((_, e)) = self.editing.as_mut().filter(|(_, e)| e.focus.is_focused(window)) {
+        let (mut which, mut result, mut changed) = ("", None, false);
+        if let Some((name, e)) = self.focused_editor(window) {
+            let before = e.text.clone();
             result = Some(e.key(k, paste.clone(), &mut copy));
-            which = "edit";
-        } else if self.composer.focus.is_focused(window) {
-            result = Some(self.composer.key(k, paste.clone(), &mut copy));
-            which = "composer";
-        } else if self.search.focus.is_focused(window) {
-            result = Some(self.search.key(k, paste.clone(), &mut copy));
-            which = "search";
-        } else if self.hf_query.focus.is_focused(window) {
-            result = Some(self.hf_query.key(k, paste.clone(), &mut copy));
-            which = "hf";
-        } else {
-            for (name, e) in self.fields.iter_mut() {
-                if e.focus.is_focused(window) {
-                    result = Some(e.key(k, paste.clone(), &mut copy));
-                    which = name;
-                    break;
-                }
-            }
-            if result.is_none() {
-                let editors = self
-                    .assistant_edits
-                    .iter_mut()
-                    .flat_map(|a| [&mut a.name, &mut a.instructions])
-                    .chain(self.mcp_edits.iter_mut().flat_map(|m| [&mut m.name, &mut m.target, &mut m.env]))
-                    .chain(self.project_edits.iter_mut().map(|(_, e)| e));
-                for e in editors {
-                    if e.focus.is_focused(window) {
-                        result = Some(e.key(k, paste.clone(), &mut copy));
-                        which = "settings";
-                        break;
-                    }
+            changed = e.text != before;
+            which = name;
+        }
+        if changed {
+            self.text_changed(which);
+        }
+        // a picture from the clipboard (a screenshot, "Copy image" in a browser)
+        if which == "composer" && paste.is_none() {
+            for entry in clip.into_iter().flat_map(|c| c.into_entries()) {
+                if let ClipboardEntry::Image(im) = entry {
+                    self.paste_image(&im);
                 }
             }
         }
@@ -831,15 +950,29 @@ impl Lumen {
             ("rename", Some(Edit::Submit)) => self.finish_rename(cx),
             ("project", Some(Edit::Submit)) => self.create_new_project(cx),
             ("edit", Some(Edit::Submit)) => self.finish_edit(cx),
-            ("search", Some(Edit::Changed)) => self.update_search(),
             ("hf", Some(Edit::Submit)) => self.search_hf(cx),
-            (_, Some(Edit::Changed)) if !which.is_empty() && which != "composer" && which != "project" && which != "rename" && which != "edit" && which != "hf" => self.settings_dirty = true,
             _ => {}
         }
         if result.is_some_and(|r| r != Edit::Ignored) {
             cx.stop_propagation();
         }
         cx.notify();
+    }
+
+    fn paste_image(&mut self, im: &gpui::Image) {
+        use base64::Engine;
+        let ext = match im.format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            gpui::ImageFormat::Gif => "gif",
+            gpui::ImageFormat::Bmp => "bmp",
+            _ => return self.toast("This kind of picture can't be pasted. Save it and attach the file.", true),
+        };
+        let n = self.attachments.iter().filter(|a| a.name.starts_with("Pasted image")).count();
+        let name = if n == 0 { format!("Pasted image.{ext}") } else { format!("Pasted image {}.{ext}", n + 1) };
+        let data = format!("data:{};base64,{}", im.format.mime_type(), base64::engine::general_purpose::STANDARD.encode(&im.bytes));
+        self.attachments.push(crate::chat::Attachment { name, path: None, data: Some(data) });
     }
 
     fn update_search(&mut self) {
@@ -907,64 +1040,7 @@ impl Lumen {
                 }))
         };
 
-        let open_id = self.open.as_ref().map(|o| o.chat.id.clone());
-        let busy_ids: HashSet<String> = self.st.generations.lock().keys().cloned().collect();
-        let projects: HashMap<String, (String, String)> = self.projects.iter().map(|p| (p.id.clone(), (p.name.clone(), p.folder.clone()))).collect();
-        let shown: Vec<Chat> = self.chats.iter().filter(|c| self.search_hits.as_ref().is_none_or(|h| h.contains(&c.id))).cloned().collect();
-
-        let mut list = div().flex().flex_col().gap(px(1.));
-        let mut last_pinned = None;
-        for c in shown {
-            if last_pinned != Some(c.pinned) {
-                list = list.child(
-                    div()
-                        .px(px(10.))
-                        .pt(px(10.))
-                        .pb(px(4.))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text3)
-                        .child(if c.pinned { "PINNED" } else { "CHATS" }),
-                );
-                last_pinned = Some(c.pinned);
-            }
-            let on = open_id.as_deref() == Some(c.id.as_str());
-            let id = c.id.clone();
-            let hover = t.surface3;
-            let busy = busy_ids.contains(&c.id);
-            let project = c.project_id.as_ref().and_then(|p| projects.get(p)).cloned();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("chat-{}", c.id)))
-                    .group("row")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .rounded(px(9.))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(t.surface2))
-                    .when(!on, move |d| d.hover(move |s| s.bg(hover)))
-                    .child(if busy { widgets::dot(t.glow, 7.).into_any_element() } else { icon(if project.is_some() { "folder" } else { "chat" }, 15., t.text3).into_any_element() })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(13.))
-                            .text_color(if on { t.text } else { t.text2 })
-                            .child(c.title.clone()),
-                    )
-                    .when_some(project, |d, (name, folder)| d.tooltip(widgets::tip(vec![format!("Project: {name}"), folder], t.dark)))
-                    .on_click(cx.listener(move |me, _, window, cx| {
-                        me.open_chat(&id, cx);
-                        window.focus(&me.composer.focus);
-                    })),
-            );
-        }
+        let list = self.render_chats(cx);
 
         let status = self.engine_status();
         div()
@@ -1045,6 +1121,96 @@ impl Lumen {
                     )
                     .child(div().text_size(px(11.)).text_color(t.text3).child("Made by Akulav")),
             )
+    }
+
+    /// The chats under their headings (pinned, then by day), the newest first.
+    fn render_chats(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let hover = t.surface3;
+        let open_id = self.open.as_ref().map(|o| o.chat.id.clone());
+        let busy_ids: HashSet<String> = self.st.generations.lock().keys().cloned().collect();
+        let now = crate::state::now_ms();
+        let hit = |c: &&Chat| self.search_hits.as_ref().is_none_or(|h| h.contains(&c.id));
+        let total = self.chats.iter().filter(hit).count();
+        let mut list = div().flex().flex_col().gap(px(1.));
+        let mut heading = "";
+        for c in self.chats.iter().filter(hit).take(self.chats_shown) {
+            let group = if c.pinned { "PINNED" } else { day_group(c.updated, now, self.tz_ms) };
+            if heading != group {
+                heading = group;
+                list = list.child(div().px(px(10.)).pt(px(10.)).pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child(group));
+            }
+            let on = open_id.as_deref() == Some(c.id.as_str());
+            let (id, id2, id3, pinned) = (c.id.clone(), c.id.clone(), c.id.clone(), c.pinned);
+            let project = c.project_id.as_ref().and_then(|p| self.projects.iter().find(|x| x.id == *p));
+            let mark = if busy_ids.contains(&c.id) {
+                widgets::dot(t.glow, 7.).into_any_element()
+            } else {
+                // (a pencil: something is written there and not sent yet)
+                icon(if self.drafts.contains_key(&c.id) { "edit" } else if project.is_some() { "folder" } else { "chat" }, 15., t.text3).into_any_element()
+            };
+            let small = |id: String, name: &'static str, tip: &str| {
+                div().id(SharedString::from(id)).p(px(5.)).rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(t.line2)).tooltip(widgets::tip(vec![tip.into()], t.dark)).child(icon(name, 13., t.text3))
+            };
+            // pin and delete under the mouse, over the end of the name
+            let actions = div()
+                .absolute()
+                .right(px(3.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .bg(if on { t.surface2 } else { hover })
+                .invisible()
+                .group_hover("row", |s| s.visible())
+                .child(small(format!("row-pin-{}", c.id), "pin", if pinned { "Unpin" } else { "Pin to the top" }).on_click(cx.listener(move |me, _, _, cx| {
+                    cx.stop_propagation();
+                    match commands::pin_chat(State(&me.st), id2.clone(), !pinned) {
+                        Ok(()) => {
+                            if let Some(o) = me.open.as_mut().filter(|o| o.chat.id == id2) {
+                                o.chat.pinned = !pinned;
+                            }
+                            me.refresh_lists();
+                        }
+                        Err(e) => me.toast(e, true),
+                    }
+                    cx.notify();
+                })))
+                .child(small(format!("row-del-{}", c.id), "trash", "Delete chat").on_click(cx.listener(move |me, _, _, cx| {
+                    cx.stop_propagation();
+                    me.confirm_delete = Some(("chat".into(), id3.clone()));
+                    cx.notify();
+                })));
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("chat-{}", c.id)))
+                    .group("row")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t.surface2))
+                    .when(!on, move |d| d.hover(move |s| s.bg(hover)))
+                    .child(mark)
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).text_color(if on { t.text } else { t.text2 }).child(c.title.clone()))
+                    .child(actions)
+                    .when_some(project, |d, p| d.tooltip(widgets::tip(vec![format!("Project: {}", p.name), p.folder.clone()], t.dark)))
+                    .on_click(cx.listener(move |me, _, window, cx| {
+                        me.open_chat(&id, cx);
+                        window.focus(&me.composer.focus);
+                    })),
+            );
+        }
+        let quiet = || div().px(px(10.)).py(px(7.)).rounded(px(9.)).text_size(px(12.)).text_color(t.text3);
+        list.when(total == 0, |d| d.child(quiet().child(if self.search_hits.is_some() { "No chat found" } else { "No chats yet" }))).when(total > self.chats_shown, |d| {
+            d.child(quiet().id("older-chats").cursor_pointer().hover(move |s| s.bg(hover)).child(format!("Show older chats ({})", total - self.chats_shown)).on_click(cx.listener(|me, _, _, cx| {
+                me.chats_shown += 5 * CHATS_SHOWN;
+                cx.notify();
+            })))
+        })
     }
 
     /// (text, colour) for the engine's state.
@@ -1142,8 +1308,8 @@ impl Lumen {
                                         .text_size(px(12.))
                                         .text_color(t.accent)
                                         .hover(|s| s.opacity(0.7))
-                                        .child("Copy details")
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(full.clone()))),
+                                        .child(if widgets::copied(&full) { "Copied" } else { "Copy details" })
+                                        .on_click(move |_, window, cx| widgets::copy(&full, full.clone(), window, cx)),
                                 ))
                             }),
                     )
@@ -1160,6 +1326,29 @@ impl Lumen {
         }
         div().absolute().bottom(px(18.)).right(px(18.)).flex().flex_col().gap(px(8.)).children(items)
     }
+}
+
+/// Chats the sidebar lists at first: a long history would slow every frame down.
+const CHATS_SHOWN: usize = 60;
+
+/// The heading a chat is listed under, by local days.
+fn day_group(at: i64, now: i64, tz: i64) -> &'static str {
+    const DAY: i64 = 86_400_000;
+    match (now + tz).div_euclid(DAY) - (at + tz).div_euclid(DAY) {
+        ..=0 => "TODAY",
+        1 => "YESTERDAY",
+        2..=6 => "PREVIOUS 7 DAYS",
+        7..=29 => "PREVIOUS 30 DAYS",
+        _ => "OLDER",
+    }
+}
+
+/// Local time minus UTC ("+02:00" → 7 200 000).
+fn utc_offset_ms() -> i64 {
+    let text = crate::calc::local_now().2;
+    let (h, m) = text.trim_start_matches(['+', '-']).split_once(':').unwrap_or(("0", "0"));
+    let mins = h.parse::<i64>().unwrap_or(0) * 60 + m.parse::<i64>().unwrap_or(0);
+    mins * 60_000 * if text.starts_with('-') { -1 } else { 1 }
 }
 
 /// How long a corner message takes to fade out.
@@ -1204,6 +1393,15 @@ impl Render for Lumen {
             window.request_animation_frame();
         }
         let sidebar = self.render_sidebar(window, cx);
+        // typed characters go to the focused text box (input.rs)
+        let editor = self.focused_editor(window).map(|(_, e)| (e.focus.clone(), e.marked.clone().map(|r| e.to_utf16(r))));
+        self.composing = editor.as_ref().and_then(|e| e.1.clone());
+        let me = cx.entity();
+        let typing = canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+            if let Some((focus, _)) = &editor {
+                window.handle_input(focus, ElementInputHandler::new(bounds, me), cx);
+            }
+        });
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -1227,6 +1425,7 @@ impl Render for Lumen {
             .font_family(FONT)
             .child(sidebar)
             .child(div().flex_1().min_w(px(0.)).h_full().opacity(0.25 + 0.75 * shown).child(page))
+            .child(typing.absolute().size_0())
             .child(self.render_toasts(window, cx))
             .children(self.new_project.as_ref().map(|p| self.render_new_project(p, window, cx)))
             .when_some(self.confirm_delete.clone(), |d, (kind, id)| d.child(self.render_delete_dialog(kind, id, cx)))
@@ -1234,12 +1433,65 @@ impl Render for Lumen {
 }
 
 impl Lumen {
+    /// The dialog's Delete (also Enter).
+    fn delete_confirmed(&mut self, kind: &str, id: &str, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        match kind {
+            "chat" => {
+                if let Err(e) = commands::delete_chat(State(&self.st), id.to_string()) {
+                    self.toast(e, true);
+                }
+                self.drafts.remove(id);
+                self.refresh_lists();
+                // (deleting another chat from the list leaves the open one alone)
+                if self.open.as_ref().is_some_and(|o| o.chat.id == id) {
+                    self.open = None;
+                    self.live = None;
+                    self.composer.take();
+                    self.attachments.clear();
+                    if let Some(first) = self.chats.first().map(|c| c.id.clone()) {
+                        self.open_chat(&first, cx);
+                    }
+                }
+            }
+            "project" => {
+                if let Err(e) = commands::delete_project(State(&self.st), id.to_string()) {
+                    self.toast(e, true);
+                }
+                self.refresh_lists();
+                self.project_edits.retain(|(p, _)| p != id);
+                if let Some(o) = self.open.as_mut().filter(|o| o.chat.project_id.as_deref() == Some(id)) {
+                    o.chat.project_id = None;
+                }
+            }
+            "model" => {
+                let (app, file) = (self.app.clone(), id.to_string());
+                self.run(cx, async move { commands::delete_model(app, file).await }, |me, r, _| {
+                    if let Err(e) = r {
+                        me.toast(e, true);
+                    }
+                    me.refresh_models();
+                });
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn render_delete_dialog(&self, kind: String, id: String, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let (title, body) = match kind.as_str() {
             "chat" => ("Delete this chat?", "Its messages are deleted for good."),
+            "project" => ("Remove this project?", "Its chats stay, without the folder. The folder and its files are not touched. The project's instructions are deleted."),
             "model" => ("Delete this model?", "The file is removed from the models folder; you can download it again."),
             _ => ("Delete?", ""),
+        };
+        // (the list can delete a chat that isn't the open one: say which)
+        let name = match kind.as_str() {
+            "chat" => self.chats.iter().find(|c| c.id == id).map(|c| c.title.clone()),
+            "project" => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
+            "model" => Some(id.clone()),
+            _ => None,
         };
         div()
             .id("modal")
@@ -1255,6 +1507,7 @@ impl Lumen {
                     .w(px(420.))
                     .shadow_lg()
                     .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .children(name.map(|n| div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(widgets::one_line(&n, 90))))
                     .child(div().text_size(px(13.)).text_color(t.text2).child(body))
                     .child(
                         div()
@@ -1265,37 +1518,30 @@ impl Lumen {
                                 me.confirm_delete = None;
                                 cx.notify();
                             })))
-                            .child(widgets::button("do-del", "Delete", Kind::Danger, true, t).on_click(cx.listener(move |me, _, _, cx| {
-                                me.confirm_delete = None;
-                                match kind.as_str() {
-                                    "chat" => {
-                                        if let Err(e) = commands::delete_chat(State(&me.st), id.clone()) {
-                                            me.toast(e, true);
-                                        }
-                                        if me.open.as_ref().is_some_and(|o| o.chat.id == id) {
-                                            me.open = None;
-                                            me.live = None;
-                                        }
-                                        me.refresh_lists();
-                                        if let Some(first) = me.chats.first().map(|c| c.id.clone()) {
-                                            me.open_chat(&first, cx);
-                                        }
-                                    }
-                                    "model" => {
-                                        let app = me.app.clone();
-                                        let file = id.clone();
-                                        me.run(cx, async move { commands::delete_model(app, file).await }, |me, r, _| {
-                                            if let Err(e) = r {
-                                                me.toast(e, true);
-                                            }
-                                            me.refresh_models();
-                                        });
-                                    }
-                                    _ => {}
-                                }
-                                cx.notify();
+                            .child(widgets::button("do-del", if kind == "project" { "Remove" } else { "Delete" }, Kind::Danger, true, t).on_click(cx.listener(move |me, _, _, cx| {
+                                me.delete_confirmed(&kind, &id, cx);
                             }))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chats_by_local_day() {
+        let h = 3_600_000;
+        // 01:00 local time (UTC+2) on a new day: 23:00 UTC of the day before
+        let (now, tz) = (100 * 24 * h - h, 2 * h);
+        assert_eq!(day_group(now - h / 2, now, tz), "TODAY");
+        assert_eq!(day_group(now - 2 * h, now, tz), "YESTERDAY");
+        assert_eq!(day_group(now - 2 * h, now, 0), "TODAY", "the same chat for someone in UTC");
+        assert_eq!(day_group(now - 6 * 24 * h, now, tz), "PREVIOUS 7 DAYS");
+        assert_eq!(day_group(now - 8 * 24 * h, now, tz), "PREVIOUS 30 DAYS");
+        assert_eq!(day_group(now - 40 * 24 * h, now, tz), "OLDER");
+        assert_eq!(day_group(now + h, now, tz), "TODAY", "a clock that was set back");
+        assert!(utc_offset_ms().abs() <= 14 * h);
     }
 }

@@ -185,7 +185,7 @@ impl Db {
     pub fn delete_project(&self, id: &str) -> Result<()> {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
-        tx.execute("DELETE FROM chats WHERE project_id=?1", [id])?; // messages cascade
+        tx.execute("UPDATE chats SET project_id=NULL WHERE project_id=?1", [id])?; // its chats stay
         tx.execute("DELETE FROM chunks WHERE project_id=?1", [id])?;
         tx.execute("DELETE FROM files WHERE project_id=?1", [id])?;
         tx.execute("DELETE FROM notes WHERE project_id=?1", [id])?;
@@ -402,6 +402,17 @@ impl Db {
         Ok(n)
     }
 
+    /// Of these files (data/attachments), the ones no message mentions any more.
+    pub fn unused_files(&self, files: Vec<String>) -> Result<Vec<String>> {
+        if files.is_empty() {
+            return Ok(files);
+        }
+        let c = self.0.lock();
+        let mut st = c.prepare("SELECT meta FROM messages WHERE meta LIKE '%\"file\"%'")?;
+        let metas: Vec<String> = st.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        Ok(files.into_iter().filter(|f| !metas.iter().any(|m| m.contains(f.as_str()))).collect())
+    }
+
     // ---------- stats ----------
     pub fn add_stat(&self, model: &str, tps: f64, tokens: u32) -> Result<()> {
         self.0.lock().execute(
@@ -450,6 +461,24 @@ mod tests {
         // the last exchange: everything to the end
         assert_eq!(db.delete_exchange(&chat.id, q3.seq).unwrap(), 2);
         assert_eq!(db.messages(&chat.id).unwrap().len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a project used to delete its chats, though the button says they stay.
+    #[test]
+    fn a_removed_project_leaves_its_chats() {
+        let dir = std::env::temp_dir().join(format!("lumen-db-test-{}", crate::state::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        let p = db.create_project("Demo", dir.to_str().unwrap()).unwrap();
+        let c = db.create_chat(Some(&p.id), "work").unwrap();
+        db.add_message(&c.id, "user", "q", "", &serde_json::json!({"images": [{"name": "a", "file": "a1.png"}]})).unwrap();
+        db.delete_project(&p.id).unwrap();
+        assert!(db.projects().unwrap().is_empty());
+        assert_eq!(db.chat(&c.id).unwrap().unwrap().project_id, None);
+        assert_eq!(db.messages(&c.id).unwrap().len(), 1);
+        assert_eq!(db.unused_files(vec!["a1.png".into(), "b2.png".into()]).unwrap(), ["b2.png"]);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -136,7 +136,7 @@ src-tauri/src/
   main.rs       start-up (runtime, hardware, the optional model load), the window, shutdown of child processes
   host.rs       AppHandle / Emitter / State / async_runtime: what the backend used from Tauri, without Tauri
   gui/          the GPUI window: app.rs (state, events, sidebar, keys, toasts), chat_view.rs, models_page.rs (Models + Engine pages),
-                settings_page.rs (tabs: TABS; engine cards on the Engine page; + About; cards laid out with `widgets::card_grid`), markdown.rs (+ LaTeX→Unicode), select.rs (mouse selection over the whole thread), widgets.rs (Editor with caret, buttons,
+                settings_page.rs (tabs: TABS; engine cards on the Engine page; + About; cards laid out with `widgets::card_grid`), markdown.rs (+ LaTeX→Unicode), input.rs (typed text from the system: `EntityInputHandler`), select.rs (mouse selection over the whole thread), widgets.rs (Editor with caret, buttons,
                 icons), theme.rs (AutoNode tokens), projects.rs (sidebar projects, New project dialog, composer folder menu), fit.rs (model fit / recommendation), speech.rs, single_instance.rs
   commands.rs   what the window asks of the backend (thin wrappers)
   api.rs        optional local OpenAI-compatible API (Settings → Local API): HTTP/1.1 proxy to llama-server
@@ -174,7 +174,7 @@ Sent with `host::Emitter::emit` into a channel that `gui/app.rs` awaits (`on_eve
 `update-prompt` (opens About), `reply-finished` (taskbar flash), `show-window` (second start), `mcp-status` (MCP servers' state), `chat-event`
 (`chat-event.kind`: busy, message, message_update, assistant_start, delta, progress, tool_pending,
 tool_start, tool_confirm / tool_confirmed (a process tool waits for the user; answered with `confirm_tool`),
-tool_progress (audit_code batches), assistant_done, assistant_failed, compress_progress, compressed, ctx, title, error).
+tool_progress (audit_code batches), unsent, assistant_done, assistant_failed, compress_progress, compressed, ctx, title, error).
 
 ## Conventions & gotchas
 - Never hold a `parking_lot` guard across `.await` (guards are !Send; commands get spawned).
@@ -214,6 +214,11 @@ tool_progress (audit_code batches), assistant_done, assistant_failed, compress_p
   (`thinking_budget_tokens` wins over `--reasoning-budget`; checked with a real llama-server), `plan_cut` / `tail_room`
   decide what a compression keeps. Never let thinking be as big as the window: that was the endless compression loop.
 - A failed turn is an `event` message `{"kind":"error"}`; show errors through `server::brief` (no log lines).
+- Typing: characters arrive as text (`gui/input.rs` → `TextBuf::input`), never from `key_char` (it ignores Caps Lock and AltGr); `on_key`
+  leaves them unhandled so the system can send them. `Lumen::focused_editor` decides which box gets keys (only one on screen).
+- A message that can't be stored goes back to its sender (`chat::give_back`): `unsent` chat-event → the composer or the chat's draft;
+  from the phone, an error event with `unsent: true` (no "Try again": that would answer the question before it).
+- `data/window.json`: the window's place (`gui/mod.rs`).
 - Text in the thread is drawn through `self.sel` (`gui/select.rs`: `styled` / `text`, a unique stable key, in reading order),
   or it can't be selected.
 - Images: `UPSCALER` (Real-ESRGAN anime 6B) + a second pass (`hires_params`), Lanczos when the upscaler is missing.

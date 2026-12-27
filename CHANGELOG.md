@@ -7,6 +7,37 @@ publishes the release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-28
+
+### Added
+- **Undo and redo** in every text box (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z).
+- **Paste a picture** into the message box with Ctrl+V: a screenshot, or "Copy image" in a browser.
+- Each chat keeps its own unsent message and files; a pencil in the list marks them.
+- The window opens where you left it, and the first time it fits smaller screens.
+- Chat list: chats are grouped by day, pin and delete appear under the mouse, and a long history shows its latest chats first.
+- Ctrl+K searches the chats; Esc clears the search.
+
+### Changed
+- Copy buttons show a check for a moment.
+- Removing a project asks first, and the delete question names what it deletes.
+- Settings → Images: the "How it works" card is gone; *Download the model now* is under the image models.
+
+### Fixed
+- **Removing a project deleted its chats**, although the button says they stay.
+- Typing: Caps Lock, characters typed with AltGr (`ș`, `@`, `€` on many keyboards), accents and input methods didn't work.
+- A message that couldn't be sent (a picture the model can't see, a file that can't be read) was lost, and *Try again* then replaced
+  the answer before it. It goes back to the message box now; so do queued messages when you stop the reply.
+- Enter in the delete question sent the message behind it. It confirms now, and Esc cancels.
+- What was typed on another page could end up in the message box of the chat.
+- An edited message was lost when the chat was still answering.
+- Pictures stayed on the disk after their chat or question was deleted.
+- An unplugged drive or renamed folder emptied the project's index.
+- Settings could be lost when Lumen was closed while saving them; an unreadable settings file is kept as `settings.broken.json`.
+- Settings: "Unsaved changes" appeared after only moving the caret, and a wrong API port still said "Settings saved".
+- Replies: bold text with code or a link inside, links with parentheses, code blocks in lists and code blocks inside code blocks.
+- *New chat* did nothing visible from another page when the open chat was empty.
+- *Undo this change* says what it did, also the second time.
+
 ## [1.8.1] - 2026-12-27
 
 ### Changed

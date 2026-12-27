@@ -229,10 +229,12 @@ pub struct SendOpts {
     pub attachments: Vec<Attachment>,
     /// regenerate / edit: the earlier message's attachments (`images`, `attached`, `files`) carried over
     pub keep: Option<Value>,
+    /// typed in the window: what could not be sent goes back to its message box
+    pub restore: bool,
 }
 
 /// A file from the composer: a path on disk (dropped or picked) or a pasted image (`data:` URL).
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     pub name: String,
     #[serde(default)]
@@ -407,6 +409,23 @@ pub struct Queued {
     pub think: bool,
     pub web: bool,
     pub attachments: Vec<Attachment>,
+    /// see `SendOpts::restore`
+    pub restore: bool,
+}
+
+/// A message that never got into the chat (an image the model can't see, an unreadable file, a stopped queue). It goes
+/// back to the window's message box; one sent from the web page leaves a note in the chat, when it failed.
+fn give_back(app: &AppHandle, state: &AppState, chat_id: &str, text: &str, attachments: &[Attachment], restore: bool, error: Option<&str>) {
+    if let Some(e) = error {
+        state.log(format!("[chat] a message was not sent: {e}"));
+    }
+    if restore {
+        emit(app, chat_id, "unsent", json!({"text": text, "attachments": attachments, "error": error}));
+    } else if let Some(e) = error {
+        if let Ok(m) = state.db.add_message(chat_id, "event", "", "", &json!({"kind": "error", "unsent": true, "error": e})) {
+            emit(app, chat_id, "message", json!({"message": m}));
+        }
+    }
 }
 
 /// Tells the window which messages wait in a chat's queue (shown under the reply until the model takes them).
@@ -416,14 +435,17 @@ fn emit_queue(app: &AppHandle, state: &AppState, chat_id: &str) {
 }
 
 /// Takes the messages queued for a chat and stores them as user messages (the model sees them in its next
-/// request). Returns how many there were.
+/// request). Returns how many were stored; one that can't be goes back to the user.
 async fn take_queued(app: &AppHandle, state: &AppState, chat_id: &str, project: Option<&Project>) -> Result<usize> {
     let q = state.queued.lock().remove(chat_id).unwrap_or_default();
-    let n = q.len();
+    let (any, mut n) = (!q.is_empty(), 0);
     for m in q {
-        store_user(app, state, chat_id, project, &m.text, &m.attachments, None, false).await?;
+        match store_user(app, state, chat_id, project, &m.text, &m.attachments, None, false).await {
+            Ok(_) => n += 1,
+            Err(e) => give_back(app, state, chat_id, &m.text, &m.attachments, m.restore, Some(&e.to_string())),
+        }
     }
-    if n > 0 {
+    if any {
         emit_queue(app, state, chat_id);
     }
     Ok(n)
@@ -558,7 +580,7 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
                 drop(g);
                 return report(&app, &opts.chat_id, Err(anyhow!("This chat is still answering. Wait for the reply or stop it first.")));
             }
-            state.queued.lock().entry(opts.chat_id.clone()).or_default().push(Queued { text: opts.text.clone(), think: opts.think, web: opts.web, attachments: opts.attachments.clone() });
+            state.queued.lock().entry(opts.chat_id.clone()).or_default().push(Queued { text: opts.text.clone(), think: opts.think, web: opts.web, attachments: opts.attachments.clone(), restore: opts.restore });
             drop(g);
             emit_queue(&app, &state, &opts.chat_id);
             return Ok(());
@@ -586,20 +608,26 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
             // the message (or the queued ones) first: it shows at once, also while the model loads
             let incoming = match first.take() {
                 Some(o) => {
-                    let p = store_user(&app, &state, &chat.id, project.as_ref(), &o.text, &o.attachments, o.keep.as_ref(), o.research).await?;
-                    Some((o.text, p))
+                    if let Err(e) = store_user(&app, &state, &chat.id, project.as_ref(), &o.text, &o.attachments, o.keep.as_ref(), o.research).await {
+                        // (no error card: its "Try again" would answer the question before this one again)
+                        give_back(&app, &state, &chat.id, &o.text, &o.attachments, o.restore, Some(&e.to_string()));
+                        return Ok(false);
+                    }
+                    Some(o.text)
                 }
                 None => {
-                    take_queued(&app, &state, &chat.id, project.as_ref()).await?;
+                    if take_queued(&app, &state, &chat.id, project.as_ref()).await? == 0 {
+                        return Ok(false);
+                    }
                     None
                 }
             };
             ensure_model(&app, &state, &chat.id, &cancel).await?;
             match incoming {
-                Some((text, _)) if research => crate::research::run(&app, &chat.id, &text, think, &cancel).await?,
+                Some(text) if research => crate::research::run(&app, &chat.id, &text, think, &cancel).await?,
                 _ => run_turn(&app, &chat.id, project.as_ref(), think, web, &cancel).await?,
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<bool, anyhow::Error>(true)
         }
         .await;
         if let Err(e) = &turn {
@@ -612,7 +640,7 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
             }
         }
         // follow-ups: title + compression (only after a reply that worked, with the model still there)
-        if !cancel.load(Ordering::Relaxed) && turn.is_ok() && state.llm_url().is_some() {
+        if !cancel.load(Ordering::Relaxed) && matches!(turn, Ok(true)) && state.llm_url().is_some() {
             if let Ok(Some(c)) = state.db.chat(&chat.id) {
                 let provisional = state.provisional_titles.lock().remove(&chat.id);
                 if provisional || DEFAULT_TITLES.contains(&c.title.as_str()) {
@@ -629,20 +657,23 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
             }
         }
         // messages queued meanwhile start the next turn; otherwise the chat is free again (both under the
-        // generations lock, so nothing queued in between is lost). A stop drops the queue.
-        let more = {
+        // generations lock, so nothing queued in between is lost). A stop or an error gives the queue back.
+        let dropped = {
             let mut g = state.generations.lock();
             let stopped = cancel.load(Ordering::Relaxed) || turn.is_err();
             let waiting = state.queued.lock().get(&chat.id).is_some_and(|q| !q.is_empty());
             if waiting && !stopped {
-                true
+                None
             } else {
                 g.remove(&chat.id);
-                state.queued.lock().remove(&chat.id);
-                false
+                Some(state.queued.lock().remove(&chat.id).unwrap_or_default())
             }
         };
-        if !more {
+        if let Some(dropped) = dropped {
+            let why = turn.is_err().then_some("The reply before it stopped with an error, so this message was not sent.");
+            for q in dropped {
+                give_back(&app, &state, &chat.id, &q.text, &q.attachments, q.restore, why);
+            }
             break turn;
         }
     };
@@ -650,10 +681,10 @@ pub async fn send(app: AppHandle, opts: SendOpts) -> Result<()> {
     state.live.lock().remove(&chat.id);
     state.provisional_titles.lock().remove(&chat.id);
     emit(&app, &chat.id, "busy", json!({"busy": false}));
-    if !cancel.load(Ordering::Relaxed) {
+    if !cancel.load(Ordering::Relaxed) && !matches!(result, Ok(false)) {
         let _ = app.emit("reply-finished", json!({"chat_id": chat.id}));
     }
-    result
+    result.map(|_| ())
 }
 
 /// A name for a chat from its first message, set the moment it is sent (the model's title replaces it
@@ -705,6 +736,26 @@ pub fn truncate(state: &AppState, chat_id: &str, seq: i64) -> Result<()> {
     Ok(())
 }
 
+/// The pictures (data/attachments) these messages show or carry.
+pub fn image_files(msgs: &[Message]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in msgs {
+        let d = &m.meta["display"];
+        let lists = [&m.meta["images"], &d["images"]].into_iter().filter_map(Value::as_array).flatten();
+        out.extend(lists.chain([d]).filter_map(|x| x["file"].as_str()).filter(|f| !f.contains(['/', '\\'])).map(str::to_string));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Removes pictures no message needs any more (after their messages were deleted).
+pub fn drop_files(state: &AppState, files: Vec<String>) {
+    for f in state.db.unused_files(files).unwrap_or_default() {
+        let _ = std::fs::remove_file(state.paths.attachments.join(f));
+    }
+}
+
 pub async fn regenerate(app: AppHandle, chat_id: String, think: bool, web: bool) -> Result<()> {
     let state = app.state::<Arc<AppState>>().inner().clone();
     let prepared = (|| {
@@ -721,7 +772,7 @@ pub async fn regenerate(app: AppHandle, chat_id: String, think: bool, web: bool)
         Ok((text, research, keep))
     })();
     let (text, research, keep) = report(&app, &chat_id, prepared)?;
-    send(app, SendOpts { chat_id, text, think, web, research, attachments: vec![], keep: Some(keep) }).await
+    send(app, SendOpts { chat_id, text, think, web, research, attachments: vec![], keep: Some(keep), restore: false }).await
 }
 
 /// Streams one assistant message: emits deltas to the UI and persists it.
@@ -1429,12 +1480,16 @@ pub async fn compress_now(app: AppHandle, chat_id: String) -> Result<()> {
     };
     emit_queue(&app, &state, &chat_id);
     emit(&app, &chat_id, "busy", json!({"busy": false}));
-    if !cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) {
+        for q in waiting {
+            give_back(&app, &state, &chat_id, &q.text, &q.attachments, q.restore, None);
+        }
+    } else {
         if let Ok(false) = r {
             emit(&app, &chat_id, "info", json!({"text": "Nothing to compress yet: there is too little before the last question."}));
         }
         for q in waiting {
-            Box::pin(send(app.clone(), SendOpts { chat_id: chat_id.clone(), text: q.text, think: q.think, web: q.web, research: false, attachments: q.attachments, keep: None })).await?;
+            Box::pin(send(app.clone(), SendOpts { chat_id: chat_id.clone(), text: q.text, think: q.think, web: q.web, research: false, attachments: q.attachments, keep: None, restore: q.restore })).await.ok();
         }
     }
     r.map(|_| ())
@@ -1451,6 +1506,18 @@ mod tests {
         for bad in [json!("{\"prompts\":[\"1girl, "), json!(""), json!("[1]"), Value::Null] {
             assert_eq!(valid_arguments(&bad), "{}");
         }
+    }
+
+    #[test]
+    fn pictures_of_a_message() {
+        let m = |meta: Value| Message { id: "m".into(), chat_id: "c".into(), seq: 1, role: "tool".into(), content: String::new(), reasoning: String::new(), meta, compressed: false, created: 0 };
+        let msgs = [
+            m(json!({"images": [{"name": "photo.png", "file": "a.png"}]})),
+            m(json!({"display": {"kind": "image", "file": "b.png"}})),
+            m(json!({"display": {"kind": "image", "images": [{"file": "b.png"}, {"file": "c.png"}, {"file": "../x.png"}]}})),
+            m(json!({"files": [{"name": "notes.txt"}]})),
+        ];
+        assert_eq!(image_files(&msgs), ["a.png", "b.png", "c.png"]);
     }
 
     #[test]

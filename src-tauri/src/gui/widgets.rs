@@ -71,7 +71,8 @@ pub enum Edit {
 }
 
 /// Plain text with a caret and a selection: typing, Backspace/Delete (Ctrl: a word), ←/→ (Ctrl: a word),
-/// Home/End, ↑/↓ between lines, Shift with any of them selects, Ctrl+A/C/X/V. The mouse places the caret,
+/// Home/End, ↑/↓ between lines, Shift with any of them selects, Ctrl+A/C/X/V, Ctrl+Z / Ctrl+Y. What is typed comes
+/// from the system (`gui/input.rs`), so Caps Lock, AltGr, accents and input methods work. The mouse places the caret,
 /// drags a selection, double-click selects a word and triple-click a line. One-line fields scroll sideways
 /// to keep the caret in view; multi-line ones scroll up and down.
 pub struct Editor {
@@ -120,7 +121,32 @@ pub struct TextBuf {
     pub enter_submits: bool,
     pub secret: bool,
     pub max_len: usize,
+    /// text still being composed (a dead key waiting for its letter, an input method)
+    pub marked: Option<Range<usize>>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    /// the last change, so that a run of the same one is undone at once
+    last: Change,
 }
+
+/// The text and caret before a change.
+struct Snap {
+    text: String,
+    caret: usize,
+    anchor: Option<usize>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Change {
+    #[default]
+    Other,
+    Typing,
+    Deleting,
+}
+
+/// Undo steps kept, and their text together (bytes).
+const MAX_UNDO: usize = 100;
+const MAX_UNDO_BYTES: usize = 4 << 20;
 
 impl std::ops::Deref for Editor {
     type Target = TextBuf;
@@ -154,6 +180,18 @@ impl Editor {
     }
 }
 
+/// Byte offset of the `n`th UTF-16 unit.
+fn from_utf16(s: &str, n: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in s.char_indices() {
+        if units >= n {
+            return i;
+        }
+        units += c.len_utf16();
+    }
+    s.len()
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -162,13 +200,88 @@ impl TextBuf {
     pub fn set(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.caret = self.text.len();
-        self.anchor = None;
+        self.forget();
     }
 
     pub fn take(&mut self) -> String {
         self.caret = 0;
-        self.anchor = None;
+        self.forget();
         std::mem::take(&mut self.text)
+    }
+
+    /// Another text: nothing of the old one can be undone, selected or composed.
+    fn forget(&mut self) {
+        self.anchor = None;
+        self.marked = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.last = Change::Other;
+    }
+
+    fn snap(&self) -> Snap {
+        Snap { text: self.text.clone(), caret: self.caret, anchor: self.anchor }
+    }
+
+    /// Called before the text changes.
+    fn remember(&mut self, change: Change) {
+        self.redo.clear();
+        if change == Change::Other || change != self.last || self.undo.is_empty() {
+            self.undo.push(self.snap());
+            while self.undo.len() > MAX_UNDO || (self.undo.len() > 1 && self.undo.iter().map(|s| s.text.len()).sum::<usize>() > MAX_UNDO_BYTES) {
+                self.undo.remove(0);
+            }
+        }
+        self.last = change;
+    }
+
+    /// One step back, or with `forward` one step forward again.
+    fn time_travel(&mut self, forward: bool) -> Edit {
+        let Some(to) = (if forward { self.redo.pop() } else { self.undo.pop() }) else { return Edit::Ignored };
+        let now = self.snap();
+        if forward { self.undo.push(now) } else { self.redo.push(now) };
+        (self.text, self.caret, self.anchor) = (to.text, to.caret, to.anchor);
+        self.marked = None;
+        self.last = Change::Other;
+        Edit::Changed
+    }
+
+    /// Text from the keyboard or an input method. It replaces `range`, else what is being composed, else the selection.
+    /// `mark`: it is still being composed; `sel`: where in it the caret goes (UTF-16, as systems count).
+    pub fn input(&mut self, range: Option<Range<usize>>, s: &str, mark: bool, sel: Option<Range<usize>>) {
+        if s.is_empty() && range.is_none() && self.marked.is_none() {
+            return;
+        }
+        let composing = self.marked.take();
+        if composing.is_none() {
+            let plain = range.is_none() && self.selection().is_none() && !mark;
+            self.remember(if plain { Change::Typing } else { Change::Other });
+        }
+        if let Some(r) = range.or(composing) {
+            let end = self.text.floor_char_boundary(r.end);
+            self.anchor = Some(self.text.floor_char_boundary(r.start).min(end));
+            self.caret = end;
+        }
+        let at = self.selection().map_or(self.caret, |r| r.start);
+        self.insert(s);
+        if mark && self.caret > at {
+            self.marked = Some(at..self.caret);
+            if let Some(sel) = sel {
+                self.caret = at + from_utf16(&self.text[at..self.caret], sel.end);
+            }
+        }
+        // (a word at a time)
+        if s.ends_with(char::is_whitespace) {
+            self.last = Change::Other;
+        }
+    }
+
+    pub fn to_utf16(&self, r: Range<usize>) -> Range<usize> {
+        let n = |i: usize| self.text[..self.text.floor_char_boundary(i)].encode_utf16().count();
+        n(r.start)..n(r.end)
+    }
+
+    pub fn range_from_utf16(&self, r: Range<usize>) -> Range<usize> {
+        from_utf16(&self.text, r.start)..from_utf16(&self.text, r.end)
     }
 
     /// The selected range, when something is selected.
@@ -205,6 +318,8 @@ impl TextBuf {
             self.anchor = None;
         }
         self.caret = i.min(self.text.len());
+        self.marked = None;
+        self.last = Change::Other;
     }
 
     fn insert(&mut self, s: &str) {
@@ -291,12 +406,15 @@ impl TextBuf {
     }
 
     /// Apply a key. `clipboard` is the clipboard's text when the key is Ctrl+V; `copy` receives text for
-    /// Ctrl+C / Ctrl+X. ↑/↓ go by text line here (`Editor::key` goes by the wrapped lines on screen).
+    /// Ctrl+C / Ctrl+X. ↑/↓ go by text line here (`Editor::key` goes by the wrapped lines on screen). Letters are
+    /// ignored: they come as text (`input`).
     pub fn key(&mut self, k: &Keystroke, clipboard: Option<String>, copy: &mut Option<String>) -> Edit {
-        let cmd = k.modifiers.control || k.modifiers.platform;
+        let cmd = is_cmd(k);
         let shift = k.modifiers.shift;
         if cmd {
             return match k.key.as_str() {
+                "z" => self.time_travel(shift),
+                "y" => self.time_travel(true),
                 "a" => {
                     self.select_all();
                     Edit::Changed
@@ -311,6 +429,7 @@ impl TextBuf {
                 "x" => match self.selection() {
                     Some(r) if !self.secret => {
                         *copy = Some(self.text[r].to_string());
+                        self.remember(Change::Other);
                         self.delete_selection();
                         Edit::Changed
                     }
@@ -318,12 +437,14 @@ impl TextBuf {
                 },
                 "v" => match clipboard {
                     Some(t) => {
+                        self.remember(Change::Other);
                         self.insert(&t);
                         Edit::Changed
                     }
                     None => Edit::Ignored,
                 },
                 "backspace" => {
+                    self.remember(Change::Deleting);
                     if !self.delete_selection() {
                         let cut = self.word_left(self.caret);
                         self.text.replace_range(cut..self.caret, "");
@@ -332,6 +453,7 @@ impl TextBuf {
                     Edit::Changed
                 }
                 "delete" => {
+                    self.remember(Change::Deleting);
                     if !self.delete_selection() {
                         let end = self.word_right(self.caret);
                         self.text.replace_range(self.caret..end, "");
@@ -360,11 +482,15 @@ impl TextBuf {
         }
         match k.key.as_str() {
             "enter" if self.multiline && (shift || !self.enter_submits) => {
+                self.remember(Change::Other);
                 self.insert("\n");
                 Edit::Changed
             }
             "enter" => Edit::Submit,
             "backspace" => {
+                if self.caret > 0 || self.selection().is_some() {
+                    self.remember(Change::Deleting);
+                }
                 if !self.delete_selection() && self.caret > 0 {
                     let p = self.prev(self.caret);
                     self.text.replace_range(p..self.caret, "");
@@ -373,6 +499,9 @@ impl TextBuf {
                 Edit::Changed
             }
             "delete" => {
+                if self.caret < self.text.len() || self.selection().is_some() {
+                    self.remember(Change::Deleting);
+                }
                 if !self.delete_selection() {
                     let n = self.next(self.caret);
                     self.text.replace_range(self.caret..n, "");
@@ -419,12 +548,8 @@ impl TextBuf {
                 self.move_to(self.at_column(end + 1, col), shift);
                 Edit::Changed
             }
-            // (Windows reports Space without a key_char)
-            "space" => {
-                self.insert(" ");
-                Edit::Changed
-            }
             "tab" if self.multiline => {
+                self.remember(Change::Other);
                 self.insert("    ");
                 Edit::Changed
             }
@@ -436,13 +561,7 @@ impl TextBuf {
                     Edit::Ignored
                 }
             }
-            _ => match k.key_char.as_ref() {
-                Some(ch) if !ch.chars().any(char::is_control) => {
-                    self.insert(ch);
-                    Edit::Changed
-                }
-                _ => Edit::Ignored,
-            },
+            _ => Edit::Ignored,
         }
     }
 
@@ -507,6 +626,13 @@ impl Editor {
         self.buf.key(k, clipboard, copy)
     }
 
+    /// Where a place in the text is on screen (an input method puts its window there).
+    pub fn place(&self, i: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let layout = self.ui.layout.borrow().clone().filter(|_| self.ui.painted.get())?;
+        let p = layout.position_for_index(self.text_to_shown(i).min(layout.len()))?;
+        Some(gpui::Bounds::new(p, gpui::size(px(1.5), layout.line_height())))
+    }
+
     /// Applies the mouse presses since the last frame (called before rendering and before keys).
     pub fn apply_mouse(&mut self) {
         let pending: Vec<Mouse> = self.ui.pending.borrow_mut().drain(..).collect();
@@ -542,6 +668,10 @@ impl Editor {
             let mut sel = t.accent;
             sel.a = if focused { 0.35 } else { 0.18 };
             highlights.push((self.text_to_shown(r.start)..self.text_to_shown(r.end), HighlightStyle { background_color: Some(sel.into()), ..Default::default() }));
+        }
+        if let Some(r) = self.marked.clone().filter(|r| r.end <= self.text.len()) {
+            let line = gpui::UnderlineStyle { thickness: px(1.), color: Some(t.text2.into()), wavy: false };
+            highlights = vec![(self.text_to_shown(r.start)..self.text_to_shown(r.end), HighlightStyle { underline: Some(line), ..Default::default() })];
         }
         let styled = StyledText::new(self.shown()).with_highlights(highlights);
         let layout = styled.layout().clone();
@@ -672,6 +802,34 @@ impl Editor {
             .border_1()
             .border_color(if focused { t.brand_a } else { t.line2 })
     }
+}
+
+/// Ctrl (⌘) is held. Not AltGr, which Windows reports as Ctrl+Alt: it types characters.
+pub fn is_cmd(k: &Keystroke) -> bool {
+    (k.modifiers.control && !k.modifiers.alt) || k.modifiers.platform
+}
+
+thread_local! {
+    /// The copy button pressed last and when: it shows a check for a moment.
+    static COPIED: RefCell<Option<(String, std::time::Instant)>> = const { RefCell::new(None) };
+}
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1400);
+
+/// Copies `text`; the button called `key` shows a check for a moment.
+pub fn copy(key: &str, text: String, window: &mut Window, cx: &mut App) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    COPIED.with(|c| *c.borrow_mut() = Some((key.to_string(), std::time::Instant::now())));
+    window.refresh();
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = cx.update(|window, _| window.refresh());
+        })
+        .detach();
+}
+
+pub fn copied(key: &str) -> bool {
+    COPIED.with(|c| c.borrow().as_ref().is_some_and(|(k, at)| k == key && at.elapsed() < COPIED_FOR))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1045,8 +1203,8 @@ mod tests {
         assert_eq!(fmt_ctx(512), "512");
     }
 
-    fn key(k: &str, ch: Option<&str>, ctrl: bool, shift: bool) -> Keystroke {
-        Keystroke { modifiers: gpui::Modifiers { control: ctrl, shift, ..Default::default() }, key: k.into(), key_char: ch.map(str::to_string) }
+    fn key(k: &str, ctrl: bool, shift: bool) -> Keystroke {
+        Keystroke { modifiers: gpui::Modifiers { control: ctrl, shift, ..Default::default() }, key: k.into(), key_char: None }
     }
 
     fn ed(multiline: bool) -> TextBuf {
@@ -1057,36 +1215,92 @@ mod tests {
     fn editing_with_a_caret() {
         let mut e = ed(true);
         let mut copy = None;
-        e.key(&key("space", None, false, false), None, &mut copy);
-        assert_eq!(e.take(), " ", "space types a space");
+        assert_eq!(e.key(&key("a", false, false), None, &mut copy), Edit::Ignored, "letters come as text, not as keys");
         for c in ["h", "é", "y"] {
-            assert_eq!(e.key(&key(c, Some(c), false, false), None, &mut copy), Edit::Changed);
+            e.input(None, c, false, None);
         }
         assert_eq!(e.text, "héy");
-        e.key(&key("left", None, false, false), None, &mut copy);
-        e.key(&key("left", None, false, false), None, &mut copy);
-        e.key(&key("backspace", None, false, false), None, &mut copy);
+        e.key(&key("left", false, false), None, &mut copy);
+        e.key(&key("left", false, false), None, &mut copy);
+        e.key(&key("backspace", false, false), None, &mut copy);
         assert_eq!((e.text.as_str(), e.caret), ("éy", 0));
-        e.key(&key("end", None, false, false), None, &mut copy);
-        assert_eq!(e.key(&key("enter", None, false, true), None, &mut copy), Edit::Changed, "Shift+Enter breaks the line");
-        e.key(&key("v", None, true, false), Some("ab\r\ncd".into()), &mut copy);
+        e.key(&key("end", false, false), None, &mut copy);
+        assert_eq!(e.key(&key("enter", false, true), None, &mut copy), Edit::Changed, "Shift+Enter breaks the line");
+        e.key(&key("v", true, false), Some("ab\r\ncd".into()), &mut copy);
         assert_eq!(e.text, "éy\nab\ncd");
-        e.key(&key("up", None, false, false), None, &mut copy);
-        e.key(&key("home", None, false, false), None, &mut copy);
-        e.key(&key("x", Some("x"), false, false), None, &mut copy);
+        e.key(&key("up", false, false), None, &mut copy);
+        e.key(&key("home", false, false), None, &mut copy);
+        e.input(None, "x", false, None);
         assert_eq!(e.text, "éy\nxab\ncd");
-        assert_eq!(e.key(&key("enter", None, false, false), None, &mut copy), Edit::Submit);
-        e.key(&key("a", None, true, false), None, &mut copy);
-        e.key(&key("c", None, true, false), None, &mut copy);
+        assert_eq!(e.key(&key("enter", false, false), None, &mut copy), Edit::Submit);
+        e.key(&key("a", true, false), None, &mut copy);
+        e.key(&key("c", true, false), None, &mut copy);
         assert_eq!(copy.as_deref(), Some("éy\nxab\ncd"));
-        e.key(&key("z", Some("z"), false, false), None, &mut copy);
+        e.input(None, "z", false, None);
         assert_eq!(e.text, "z", "typing replaces a select-all");
         e.set("foo bar/baz");
-        e.key(&key("backspace", None, true, false), None, &mut copy);
+        e.key(&key("backspace", true, false), None, &mut copy);
         assert_eq!(e.text, "foo bar/");
         let mut one = ed(false);
-        one.key(&key("v", None, true, false), Some("a\nb".into()), &mut copy);
+        one.key(&key("v", true, false), Some("a\nb".into()), &mut copy);
         assert_eq!(one.text, "ab", "a field stays one line");
+    }
+
+    #[test]
+    fn undo_and_redo() {
+        let mut e = ed(true);
+        let mut copy = None;
+        let mut press = |e: &mut TextBuf, k: &str, ctrl: bool, shift: bool| e.key(&key(k, ctrl, shift), Some("PASTE".into()), &mut copy);
+        for c in "one two".chars() {
+            e.input(None, &c.to_string(), false, None);
+        }
+        press(&mut e, "z", true, false);
+        assert_eq!(e.text, "one ", "a word at a time");
+        press(&mut e, "y", true, false);
+        assert_eq!(e.text, "one two");
+        press(&mut e, "a", true, false);
+        press(&mut e, "v", true, false);
+        assert_eq!(e.text, "PASTE");
+        press(&mut e, "z", true, false);
+        assert_eq!((e.text.as_str(), e.selection()), ("one two", Some(0..7)), "what a paste replaced comes back");
+        press(&mut e, "z", true, false);
+        press(&mut e, "z", true, false);
+        assert_eq!(e.text, "");
+        assert_eq!(press(&mut e, "z", true, false), Edit::Ignored);
+        press(&mut e, "z", true, true);
+        assert_eq!(e.text, "one ", "Ctrl+Shift+Z goes forward too");
+        for _ in 0..3 {
+            press(&mut e, "backspace", false, false);
+        }
+        press(&mut e, "z", true, false);
+        assert_eq!(e.text, "one ", "a run of Backspace is one step");
+        e.take();
+        assert_eq!(press(&mut e, "z", true, false), Edit::Ignored, "a sent message doesn't come back");
+    }
+
+    /// Dead keys and input methods: the text is marked while it is composed, then replaced.
+    #[test]
+    fn composing_text() {
+        let mut e = ed(true);
+        e.set("ab");
+        e.input(None, "´", true, None);
+        assert_eq!((e.text.as_str(), e.marked.clone()), ("ab´", Some(2..4)));
+        e.input(None, "é", false, None);
+        assert_eq!((e.text.as_str(), e.marked.clone()), ("abé", None));
+        e.input(None, "にほ", true, Some(1..1));
+        assert_eq!(e.caret, 4 + 3);
+        e.input(None, "", true, None);
+        assert_eq!((e.text.as_str(), e.marked.clone()), ("abé", None), "cancelled");
+        e.select_all();
+        e.input(None, "", false, None);
+        assert_eq!(e.text, "abé", "nothing typed: the selection stays");
+        e.set("a😀b");
+        assert_eq!(e.to_utf16(1..5), 1..3);
+        assert_eq!(e.range_from_utf16(1..3), 1..5);
+        let mut copy = None;
+        let mut altgr = key("a", true, false);
+        altgr.modifiers.alt = true;
+        assert_eq!(e.key(&altgr, None, &mut copy), Edit::Ignored, "AltGr+A is not Ctrl+A");
     }
 
     #[test]
@@ -1094,30 +1308,30 @@ mod tests {
         let mut e = ed(false);
         let mut copy = None;
         e.set("hello big world");
-        e.key(&key("left", None, true, true), None, &mut copy);
+        e.key(&key("left", true, true), None, &mut copy);
         assert_eq!(e.selection(), Some(10..15), "Ctrl+Shift+← selects a word");
-        e.key(&key("c", None, true, false), None, &mut copy);
+        e.key(&key("c", true, false), None, &mut copy);
         assert_eq!(copy.take().as_deref(), Some("world"));
-        e.key(&key("X", Some("X"), false, true), None, &mut copy);
+        e.input(None, "X", false, None);
         assert_eq!(e.text, "hello big X", "typing replaces the selection");
-        e.key(&key("home", None, false, false), None, &mut copy);
-        e.key(&key("right", None, true, false), None, &mut copy);
+        e.key(&key("home", false, false), None, &mut copy);
+        e.key(&key("right", true, false), None, &mut copy);
         assert_eq!(e.caret, 5, "Ctrl+→ goes to the end of the word");
-        e.key(&key("end", None, false, true), None, &mut copy);
-        e.key(&key("backspace", None, false, false), None, &mut copy);
+        e.key(&key("end", false, true), None, &mut copy);
+        e.key(&key("backspace", false, false), None, &mut copy);
         assert_eq!(e.text, "hello", "Backspace deletes the selection");
         e.select_word(2);
         assert_eq!(e.selection(), Some(0..5), "double-click selects the word");
-        e.key(&key("left", None, false, false), None, &mut copy);
+        e.key(&key("left", false, false), None, &mut copy);
         assert_eq!((e.caret, e.selection()), (0, None), "← collapses to the start");
-        e.key(&key("delete", None, true, false), None, &mut copy);
+        e.key(&key("delete", true, false), None, &mut copy);
         assert_eq!(e.text, "", "Ctrl+Delete removes the word after");
 
         // multi-line fields in Settings break the line on Enter; the composer sends
         let mut area = ed(true);
         area.enter_submits = false;
         area.set("a");
-        assert_eq!(area.key(&key("enter", None, false, false), None, &mut copy), Edit::Changed);
+        assert_eq!(area.key(&key("enter", false, false), None, &mut copy), Edit::Changed);
         assert_eq!(area.text, "a\n");
         let mut secret = ed(false);
         secret.secret = true;
